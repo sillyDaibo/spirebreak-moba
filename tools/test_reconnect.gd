@@ -90,10 +90,11 @@ func _run() -> void:
 		_fail("closed port %d did not fail within 8s" % closed_port)
 	await _wait(0.1)
 
-	# POST_MATCH window: every new peer is REJECTed and dropped. The test handler calls
+	# PLAYING: every new peer is REJECTed and dropped. The test handler calls
 	# disconnect_from() synchronously from the rejected signal, i.e. the original crash path.
-	server.state = GameServer.State.POST_MATCH
-	server._post_timer = 999.0
+	# (POST_MATCH now accepts and defers the welcome instead, so PLAYING is the reject path.)
+	server.state = GameServer.State.PLAYING
+	server._post_timer = 0.0
 	var reject_ok := 0
 	for i in reject_cycles:
 		var before := rejects
@@ -113,7 +114,7 @@ func _run() -> void:
 			_fail("reject cycle %d: client did not close" % (i + 1))
 			break
 	if failures.is_empty():
-		print("PASS post-match reject %dx" % reject_ok)
+		print("PASS in-match reject %dx" % reject_ok)
 
 	server.state = GameServer.State.LOBBY
 	server._post_timer = 0.0
