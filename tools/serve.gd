@@ -95,9 +95,10 @@ func _print_stats(now: int) -> void:
 	last_cpu_ms = now
 	var cpu_core := cpu_delta / maxf(wall_delta, 0.001)
 	var tick_ms := Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0
-	print("SERVE t=%.1fs tick=%d state=%s players=%d slots=%d entities=%d snap=%.1fKB sent=%dB/%dpkt err=%d matches=%d resume=%d/%d tick_ms=%.2f rss=%.1fMB cpu=%.2fcore" % [
+	print("SERVE t=%.1fs tick=%d state=%s players=%d slots=%d entities=%d snap=%.1fKB/%dch max=%dB sent=%dB/%dpkt err=%d matches=%d resume=%d/%d tick_ms=%.2f rss=%.1fMB cpu=%.2fcore" % [
 		elapsed, int(s["tick"]), s["state"], int(s["players"]), int(s["slots"]),
-		int(s["entities"]), float(s["snapshot_kb"]), int(s["bytes_sent"]), int(s["packets_sent"]),
+		int(s["entities"]), float(s["snapshot_kb"]), int(s["snapshot_chunks"]),
+		int(s["max_snapshot_bytes"]), int(s["bytes_sent"]), int(s["packets_sent"]),
 		int(s["send_errors"]), int(s["matches"]), int(s["resume_ok"]), int(s["resume_fail"]),
 		tick_ms, _rss_mb(), cpu_core])
 

@@ -64,6 +64,8 @@ const RESUME_REPLY_TIMEOUT_MS := 5000
 ## the Hero guards (scripts/units/hero.gd) a one-line call without scene plumbing.
 static var instance: NetClient = null
 
+const NetSnapshotAssembler := preload("res://scripts/net/snapshot_assembler.gd")
+
 var api: SceneMultiplayer = null
 var peer: ENetMultiplayerPeer = null
 var host := DEFAULT_HOST
@@ -97,6 +99,8 @@ var _pending_resume_fail := -1
 var lobby := {}
 ## Last decoded snapshot tick (the server runs 60Hz, snapshots 20Hz).
 var last_tick := 0
+## Chunked-snapshot reassembly + drop accounting.
+var snapshot_assembler: NetSnapshotAssembler = NetSnapshotAssembler.new()
 ## The match Arena once MatchLoader has created it.
 var arena: Arena = null
 var loader: NetMatchLoader = null
@@ -296,6 +300,7 @@ func _flush_teardown() -> void:
 ## The only place that releases api/peer. RefCounted handles the rest; never free().
 func _teardown() -> void:
 	_drop_transport()
+	snapshot_assembler.reset()
 	lobby = {}
 	slot = -1
 	is_host = false
@@ -326,6 +331,7 @@ func _drop_transport() -> void:
 
 
 func _process(delta: float) -> void:
+	snapshot_assembler.expire(Time.get_ticks_msec())
 	if fx_debug:
 		_fx_dbg_t += delta
 		if _fx_dbg_t >= 5.0:
@@ -434,6 +440,7 @@ func _begin_reconnect() -> void:
 	reconnecting = true
 	_awaiting_resume = false
 	resume_fail_code = 0
+	snapshot_assembler.reset()
 	_reconnect_until_ms = Time.get_ticks_msec() + reconnect_grace_ms
 	_next_retry_ms = Time.get_ticks_msec() + reconnect_retry_ms
 	logged.emit("net: reconnecting (%ds grace)" % int(reconnect_grace_ms / 1000))
@@ -498,6 +505,7 @@ func _apply_resume_ok(packet: PackedByteArray, off: int) -> void:
 	_last_input_ms = 0
 	_move_target = Vector2.INF
 	_was_moving = false
+	snapshot_assembler.reset()
 	if arena != null and is_instance_valid(arena):
 		arena.reset_local_prediction()
 	logged.emit("net: resumed slot=%d" % slot)
@@ -586,7 +594,7 @@ func _on_peer_packet(_peer_id: int, packet: PackedByteArray) -> void:
 	var type := packet.decode_u8(off)
 	match type:
 		NetProtocol.SNAPSHOT_MAGIC:
-			snapshot.emit(packet.slice(off))
+			_receive_snapshot(packet.slice(off))
 		NetProtocol.EVENT_MATCH_START:
 			var ms = NetProtocol.decode_match_start(packet.slice(off))
 			if ms != null:
@@ -632,6 +640,21 @@ func _on_peer_packet(_peer_id: int, packet: PackedByteArray) -> void:
 			_apply_resume_ok(packet, off)
 		MSG_RESUME_FAIL:
 			_apply_resume_fail(packet, off)
+
+
+## Feeds one snapshot datagram; emits the consolidated packet once all chunks of a tick land.
+func _receive_snapshot(bytes: PackedByteArray) -> void:
+	var packet: PackedByteArray = snapshot_assembler.push(bytes, Time.get_ticks_msec())
+	if not packet.is_empty():
+		snapshot.emit(packet)
+
+
+func snapshots_dropped() -> int:
+	return snapshot_assembler.drops
+
+
+func snapshots_completed() -> int:
+	return snapshot_assembler.frames
 
 
 func _decode_welcome(packet: PackedByteArray, off: int) -> void:

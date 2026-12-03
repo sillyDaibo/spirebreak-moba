@@ -127,7 +127,9 @@ enum Mode { LOCAL = 0, SERVER = 1, CLIENT = 2 }
 u8  magic = 0x53 ('S')
 u8  version = 1
 u32 tick
-u16 count
+u16 count        # records in this chunk
+u8  chunk_index  # 0 .. chunk_count-1
+u8  chunk_count  # >= 1
 count × 27 bytes:
   u16 net_id
   u8  kind        # 0 hero, 1 creep, 2 structure, 3 neutral
@@ -150,8 +152,12 @@ count × 27 bytes:
   u16 move_speed  # 英雄当前移动速度 / 4 (px/s)；非英雄填 0
 ```
 
-约 27B × 70 实体 ≈ 1.9KB/帧，20Hz ≈ 38KB/s/客户端。MVP 够用。
-客户端用最近两个快照做 **100ms 延迟插值**；`hp/mana/level/flags` 直接取最新值。
+头固定 10B。服务端按 **每片最多 48 条记录** 分片（48×27+10 = 1306B，低于 ENet
+MTU 1392），20Hz 每帧发送 `chunk_count` 个 unreliable 包；空快照也带完整头（count=0，
+chunk_index=0，chunk_count=1）。客户端按 `tick` 缓存分片，收齐后按 `chunk_index` 顺序拼接
+`records` 再交给 `Arena.hydrate_snapshot()`；**250ms** 内未收齐的帧整帧丢弃并计数，
+下一帧独立处理（丢一片不会卡住或崩溃）。客户端用最近两个完整快照做 **100ms** 延迟插值；
+`hp/mana/level/flags` 直接取最新值。
 `data_id` 是客户端恢复模型/兵种/建筑层级的唯一依据；英雄下标越界时客户端才降级使用
 net_id 顺序，并打印 warning。
 `move_speed` 只用于本地英雄移动预测；非本地单位仍然只做插值。

@@ -7,14 +7,17 @@ extends RefCounted
 ## little endian. See docs/net/NETWORK_PLAN.md sections 5 and 6.
 ##
 ## Command:  u8 type, u8 seq, u32 tick, payload        (payload layout in NetCommands)
-## Snapshot: u8 magic (0x53), u8 version (1), u32 tick, u16 count, count x 27 bytes.
+## Snapshot: u8 magic (0x53), u8 version (1), u32 tick, u16 count,
+##           u8 chunk_index, u8 chunk_count, count x 27 bytes.
 ## Event:    u8 event_type, u8 version, payload        (see encode_* below)
 
 const SNAPSHOT_MAGIC := 0x53
 const SNAPSHOT_VERSION := 1
-const SNAPSHOT_HEADER_SIZE := 8
+const SNAPSHOT_HEADER_SIZE := 10
 const SNAPSHOT_RECORD_SIZE := 27
 const SNAPSHOT_MAX_COUNT := 65535
+## 48 x 27 + 10 = 1306 B per datagram, comfortably below the ENet MTU (1392).
+const SNAPSHOT_CHUNK_RECORDS := 48
 
 ## Event ids / version. MATCH_START / MATCH_OVER / KILL are reliable, the FX stream is
 ## unreliable (a dropped visual never affects state).
@@ -269,7 +272,27 @@ static func decode_commands(bytes: PackedByteArray) -> Array:
 ## net_id, kind, team, x, y, hp, max_hp, mana_pct, level, flags, facing, gold, cds,
 ## data_id, max_mana, move_speed.
 ## Values outside the wire ranges are clamped (the server owns correctness).
+## A single-chunk packet always carries chunk_index=0 / chunk_count=1.
 static func encode_snapshot(tick: int, records: Array) -> PackedByteArray:
+	return _encode_snapshot_chunk(tick, records, 0, 1)
+
+
+## Splits a snapshot into datagrams of at most SNAPSHOT_CHUNK_RECORDS records (1306 B).
+## An empty snapshot still produces exactly one chunk so every frame keeps the chunk fields.
+static func encode_snapshot_chunks(tick: int, records: Array) -> Array[PackedByteArray]:
+	var total := records.size()
+	var count := maxi(1, ceili(float(total) / float(SNAPSHOT_CHUNK_RECORDS)))
+	count = mini(count, 255)
+	var out: Array[PackedByteArray] = []
+	for i in count:
+		var start := i * SNAPSHOT_CHUNK_RECORDS
+		var end := mini(start + SNAPSHOT_CHUNK_RECORDS, total)
+		out.append(_encode_snapshot_chunk(tick, records.slice(start, end), i, count))
+	return out
+
+
+static func _encode_snapshot_chunk(tick: int, records: Array, chunk_index: int,
+		chunk_count: int) -> PackedByteArray:
 	var count := mini(records.size(), SNAPSHOT_MAX_COUNT)
 	var b := PackedByteArray()
 	b.resize(SNAPSHOT_HEADER_SIZE + count * SNAPSHOT_RECORD_SIZE)
@@ -277,6 +300,8 @@ static func encode_snapshot(tick: int, records: Array) -> PackedByteArray:
 	b.encode_u8(1, SNAPSHOT_VERSION)
 	b.encode_u32(2, tick & 0xFFFFFFFF)
 	b.encode_u16(6, count)
+	b.encode_u8(8, clampi(chunk_index, 0, 255))
+	b.encode_u8(9, clampi(chunk_count, 0, 255))
 	var off := SNAPSHOT_HEADER_SIZE
 	for i in count:
 		var r: Dictionary = records[i]
@@ -303,19 +328,40 @@ static func encode_snapshot(tick: int, records: Array) -> PackedByteArray:
 	return b
 
 
-## Returns {"tick": int, "records": Array} or {} for a bad / truncated packet.
+## Header-only decode for chunk reassembly: {tick, count, chunk_index, chunk_count, offset}
+## or {} for a bad / truncated packet. `count` is the number of records in this chunk.
+static func decode_snapshot_meta(bytes: PackedByteArray, offset := 0) -> Dictionary:
+	if bytes.size() < offset + SNAPSHOT_HEADER_SIZE:
+		return {}
+	if bytes.decode_u8(offset) != SNAPSHOT_MAGIC \
+			or bytes.decode_u8(offset + 1) != SNAPSHOT_VERSION:
+		return {}
+	var count := bytes.decode_u16(offset + 6)
+	var chunk_index := bytes.decode_u8(offset + 8)
+	var chunk_count := bytes.decode_u8(offset + 9)
+	if chunk_count == 0 or chunk_index >= chunk_count:
+		return {}
+	if bytes.size() < offset + SNAPSHOT_HEADER_SIZE + count * SNAPSHOT_RECORD_SIZE:
+		return {}
+	return {
+		"tick": bytes.decode_u32(offset + 2),
+		"count": count,
+		"chunk_index": chunk_index,
+		"chunk_count": chunk_count,
+		"offset": offset + SNAPSHOT_HEADER_SIZE,
+	}
+
+
+## Returns {"tick": int, "records": Array, "chunk_index": int, "chunk_count": int} or {}.
+## This decodes one chunk; use NetSnapshotAssembler to reassemble a multi-chunk frame.
 static func decode_snapshot(bytes: PackedByteArray) -> Dictionary:
-	if bytes.size() < SNAPSHOT_HEADER_SIZE:
+	var meta := decode_snapshot_meta(bytes)
+	if meta.is_empty():
 		return {}
-	if bytes.decode_u8(0) != SNAPSHOT_MAGIC or bytes.decode_u8(1) != SNAPSHOT_VERSION:
-		return {}
-	var tick := bytes.decode_u32(2)
-	var count := bytes.decode_u16(6)
-	if bytes.size() < SNAPSHOT_HEADER_SIZE + count * SNAPSHOT_RECORD_SIZE:
-		return {}
+	var count := int(meta["count"])
 	var records: Array = []
 	records.resize(count)
-	var off := SNAPSHOT_HEADER_SIZE
+	var off := int(meta["offset"])
 	for i in count:
 		records[i] = {
 			"net_id": bytes.decode_u16(off),
@@ -341,7 +387,12 @@ static func decode_snapshot(bytes: PackedByteArray) -> Dictionary:
 			"move_speed": bytes.decode_u16(off + 25),
 		}
 		off += SNAPSHOT_RECORD_SIZE
-	return {"tick": tick, "records": records}
+	return {
+		"tick": int(meta["tick"]),
+		"records": records,
+		"chunk_index": int(meta["chunk_index"]),
+		"chunk_count": int(meta["chunk_count"]),
+	}
 
 
 # ---------------- reliable events ----------------

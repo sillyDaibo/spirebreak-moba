@@ -22,6 +22,7 @@ extends SceneTree
 
 const RELIABLE := MultiplayerPeer.TRANSFER_MODE_RELIABLE
 const UNRELIABLE := MultiplayerPeer.TRANSFER_MODE_UNRELIABLE
+const NetSnapshotAssembler := preload("res://scripts/net/snapshot_assembler.gd")
 
 var opts := {
 	"host": "127.0.0.1",
@@ -78,6 +79,7 @@ var net_team := {}
 
 var seq := 0
 var cmd_tick := 0
+var snapshot_assembler: NetSnapshotAssembler = NetSnapshotAssembler.new()
 var connect_start_ms := 0
 var connect_ms := -1
 var started_ms := 0
@@ -127,6 +129,7 @@ func _process(_delta: float) -> bool:
 	if api != null:
 		api.poll()
 	var now := Time.get_ticks_msec()
+	snapshot_assembler.expire(now)
 	if match_over:
 		# Ask ENet for a graceful disconnect (after queued packets), keep polling until it lands,
 		# then exit. This keeps the server's teardown free of forced-close noise.
@@ -434,6 +437,10 @@ func _on_match_start(b: PackedByteArray) -> void:
 
 
 func _on_snapshot(b: PackedByteArray) -> void:
+	var full: PackedByteArray = snapshot_assembler.push(b, Time.get_ticks_msec())
+	if full.is_empty():
+		return
+	b = full
 	var snap := NetProtocol.decode_snapshot(b)
 	if snap.is_empty():
 		return
