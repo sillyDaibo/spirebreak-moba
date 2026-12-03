@@ -180,6 +180,7 @@ net_id 顺序，并打印 warning。
 | `0x13` | `KILL` | `u16 killer_net_id, u16 victim_net_id`（0 = 无击杀者） | reliable |
 | `0x14` | `SHOT` | `u16 src_net_id, u16 target_net_id, u8 style, i16 dx, i16 dy` | unreliable |
 | `0x15` | `IMPACT` | `u16 src_net_id, i16 x, i16 y, u8 kind, u16 radius` | unreliable |
+| `0x16` | `INVENTORY` | `u16 net_id, u8 count, count × u8`（catalog 下标） | reliable |
 
 FX 事件（`0x12`/`0x14`/`0x15`）是**纯表现**，允许丢失；服务端用 unreliable 广播，客户端
 丢失时只是少一个视觉，不影响状态。
@@ -300,3 +301,11 @@ env -u DISPLAY godot --headless --path . --fixed-fps 60 \
 | M1 | A 完成重构 + protocol；D 完成构建/部署骨架 | baseline 全绿；服务器能装 Godot 并跑 sim |
 | M2 | B 服务端 + C 客户端并行 | 本机 10 客户端跑完一局 |
 | M3 | 集成、压测、部署 | 2C2G 上 5v5 稳定跑完，CPU < 0.3 core |
+
+### 6.1 装备同步 `INVENTORY`
+
+- 服务端在以下时机为该英雄广播一次（reliable）：
+  - 英雄首次生成（空列表）；
+  - 该英雄 `items` 发生变化（购买/合成）后 0.5 秒内。
+- `count` 最多 6；`catalog` 下标对应 `match_config.item_catalog.items`，客户端用它还原 `ItemData`。
+- 客户端收到后替换该英雄的 `items` 数组并刷新 HUD/商店/计分板；不触发任何本地数值结算。
