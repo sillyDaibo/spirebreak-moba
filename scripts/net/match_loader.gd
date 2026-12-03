@@ -1,0 +1,188 @@
+class_name NetMatchLoader
+extends Node
+## Turns MATCH_START into a CLIENT Arena. Owns the snapshot -> Arena.hydrate_snapshot link.
+##
+## The Arena is configured *before* it enters the tree: mode = CLIENT and lineup restored
+## from the roster indices in MATCH_START (HeroData objects, not data_ids). After add_child
+## the loader identifies this player's hero by (team, data_id) — lobby guarantees no
+## duplicate picks inside a team — and points the HUD/camera at it.
+
+const MATCH_SCENE := "res://scenes/match.tscn"
+const CONFIG_PATH := "res://data/match_config.tres"
+
+var client: NetClient = null
+var arena: Arena = null
+var local_net_id := 0
+var local_team := 0
+var local_pick := -1
+var _pending_kills: Array = []
+
+
+func _ready() -> void:
+	if client == null:
+		return
+	client.match_started.connect(_on_match_started)
+	client.snapshot.connect(_on_snapshot)
+	client.match_over.connect(_on_match_over)
+	client.kill_event.connect(_on_kill)
+	client.cast_fx.connect(_on_cast_fx)
+
+
+## Drops the current match (explicit disconnect). The scene tree owns the actual navigation.
+func reset() -> void:
+	if arena != null and is_instance_valid(arena):
+		if is_inside_tree() and get_tree().current_scene == arena:
+			get_tree().current_scene = null
+		arena.queue_free()
+	arena = null
+	local_net_id = 0
+	local_pick = -1
+	_pending_kills.clear()
+
+
+func _on_match_started(data: Dictionary) -> void:
+	if arena != null and is_instance_valid(arena):
+		return
+	var cfg := load(CONFIG_PATH) as MatchConfig
+	if cfg == null:
+		push_error("net: match config missing")
+		return
+	var dawn := _heroes_for(data.get("dawn", []), cfg)
+	var dusk := _heroes_for(data.get("dusk", []), cfg)
+	local_team = client.my_team() if client != null else 0
+	local_pick = _local_roster_index(dawn, dusk, cfg)
+	local_net_id = 0
+	var scene := load(MATCH_SCENE) as PackedScene
+	var a := scene.instantiate() as Arena
+	a.mode = NetMode.Mode.CLIENT
+	a.lineup = {"dawn": dawn, "dusk": dusk}
+	var tree := get_tree()
+	var old := tree.current_scene
+	tree.root.add_child(a)
+	tree.current_scene = a
+	arena = a
+	if old != null and old != a:
+		old.queue_free()
+	client.arena = a
+	print("net: MATCH_START dawn=%s dusk=%s team=%d pick=%d" %
+			[data.get("dawn", []), data.get("dusk", []), local_team, local_pick])
+
+
+## Roster indices from MATCH_START -> HeroData, keeping the wire order (team slot order).
+func _heroes_for(indices: Array, cfg: MatchConfig) -> Array:
+	var out: Array = []
+	for idx in indices:
+		var i := int(idx)
+		if i >= 0 and i < cfg.roster.size():
+			out.append(cfg.roster[i])
+	return out
+
+
+func _local_roster_index(dawn: Array, dusk: Array, cfg: MatchConfig) -> int:
+	if client != null:
+		var picked := client.my_pick()
+		if picked >= 0 and picked != 255:
+			return picked
+	# Fallback: MATCH_START lists heroes in team slot order.
+	var list: Array = dawn if local_team == 0 else dusk
+	var within := 0
+	if client != null and client.slot >= 0:
+		within = client.slot % 5
+	if within < list.size():
+		return _roster_index_of(list[within], cfg)
+	return -1
+
+
+func _roster_index_of(d: HeroData, cfg: MatchConfig) -> int:
+	if d == null:
+		return -1
+	for i in cfg.roster.size():
+		var rd: HeroData = cfg.roster[i]
+		if rd != null and rd.id == d.id:
+			return i
+	return -1
+
+
+func _on_snapshot(bytes: PackedByteArray) -> void:
+	if arena == null or not is_instance_valid(arena):
+		return
+	var snap := NetProtocol.decode_snapshot(bytes)
+	if snap.is_empty():
+		return
+	client.last_tick = int(snap["tick"])
+	arena.net_tick = client.last_tick
+	arena.time = float(client.last_tick) / 60.0
+	if local_net_id == 0:
+		local_net_id = _find_local_hero(snap["records"])
+		if local_net_id != 0:
+			print("net: local hero net_id=%d" % local_net_id)
+	arena.hydrate_snapshot(bytes)
+	# Point the HUD/camera at our hero after the whole snapshot exists, so portraits and the
+	# team bar see every unit from the first frame.
+	if local_net_id != 0 and arena.player == null:
+		arena.set_local_player_net_id(local_net_id)
+	_flush_kills()
+
+
+func _find_local_hero(records: Array) -> int:
+	var fallback := 0
+	for r in records:
+		if int(r.get("kind", -1)) != Unit.Kind.HERO or int(r.get("team", -1)) != local_team:
+			continue
+		var id := int(r["net_id"])
+		if fallback == 0:
+			fallback = id
+		if local_pick >= 0 and int(r.get("data_id", -1)) == local_pick:
+			return id
+	if fallback != 0:
+		push_warning("net: local hero pick %d not in snapshot, using team net_id %d" % [local_pick, fallback])
+	return fallback
+
+
+func _on_kill(killer: int, victim: int) -> void:
+	_pending_kills.append([killer, victim])
+	_flush_kills()
+
+
+func _flush_kills() -> void:
+	if arena == null or _pending_kills.is_empty():
+		return
+	var keep: Array = []
+	for pair in _pending_kills:
+		var killer = arena.by_net_id.get(int(pair[0]))
+		var victim = arena.by_net_id.get(int(pair[1]))
+		if victim is Unit:
+			var vt := int((victim as Unit).team)
+			# Score for the killer's team; an uncredited kill (0) goes to the other side.
+			var score_team := vt
+			if killer is Unit:
+				score_team = int((killer as Unit).team)
+			elif vt == 0 or vt == 1:
+				score_team = 1 - vt
+			if score_team >= 0 and score_team < arena.kills.size():
+				arena.kills[score_team] += 1
+			if killer is Unit:
+				arena.feed.emit("%s slain by %s" % [(victim as Unit).display_name, (killer as Unit).display_name], score_team)
+			else:
+				arena.feed.emit("%s slain" % (victim as Unit).display_name, score_team)
+		elif keep.size() < 16:
+			keep.append(pair)
+	_pending_kills = keep
+
+
+func _on_match_over(data: Dictionary) -> void:
+	if arena == null:
+		return
+	arena.over = true
+	arena.winner = int(data.get("winner", 0))
+	arena.end_reason = str(data.get("reason", ""))
+	arena.match_over.emit(arena.winner)
+	print("net: MATCH_OVER winner=%d reason=%s" % [arena.winner, arena.end_reason])
+
+
+## CAST_FX currently only needs a little world feedback; the server already resolved the hit.
+func _on_cast_fx(data: Dictionary) -> void:
+	if arena == null:
+		return
+	var pos := NetCommands.dequantize_pos(int(data.get("x", 0)), int(data.get("y", 0)))
+	arena.fx_ring(pos, 8.0, 46.0, Color(0.6, 0.8, 1.0, 0.7), 0.25, 3.0)

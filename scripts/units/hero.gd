@@ -152,6 +152,10 @@ func can_use_item() -> bool:
 ## Uses the active item. Blink: `aim` may hold "dir" (+ "mag" 0..1 = fraction of max range)
 ## or "point"; empty = full range toward the move direction / facing.
 func use_item(aim := {}) -> bool:
+	# net: the server owns a CLIENT hero; forward the intent instead of acting locally.
+	if _net_client_input():
+		NetClient.instance.send_item(aim)
+		return true
 	if not can_use_item():
 		return false
 	var it := active_item()
@@ -257,13 +261,29 @@ func cur_speed() -> float:
 
 # ---------------- commands (used by the HUD and by bots) ----------------
 
+## net: true for this player's hero while a CLIENT Arena is driven by a remote server.
+func _net_client_input() -> bool:
+	return is_player and arena != null and arena.mode == NetMode.Mode.CLIENT \
+			and NetClient.instance != null
+
+
 func command_move(p: Vector2) -> void:
+	# net: CLIENT only records the point; NetClient turns it into 20Hz MOVE commands.
+	if _net_client_input():
+		NetClient.instance.set_move_target(p)
+		attack_target = null
+		attack_command = false
+		return
 	move_point = p
 	has_move_point = true
 	attack_command = false
 
 
 func command_attack(u: Unit) -> void:
+	# net: in CLIENT mode the raw target is kept here and NetClient sends ATTACK for it.
+	if _net_client_input():
+		NetClient.instance.clear_move_target()
+		NetClient.instance.note_attack_intent()
 	if valid(u) and u.is_targetable_by(team):
 		attack_target = u
 		attack_command = true
@@ -306,6 +326,10 @@ func find_attack_target(extra := 320.0) -> Unit:
 
 
 func start_recall() -> void:
+	# net: forwarded to the authoritative server in CLIENT mode.
+	if _net_client_input():
+		NetClient.instance.send_recall()
+		return
 	if not alive or recall_t > 0.0 or not dash.is_empty():
 		return
 	recall_t = arena.config.recall_time
@@ -325,6 +349,10 @@ func _finish_recall() -> void:
 
 
 func cast_heal() -> bool:
+	# net: forwarded to the authoritative server in CLIENT mode.
+	if _net_client_input():
+		NetClient.instance.send_heal()
+		return true
 	if not alive or heal_cd > 0.0:
 		return false
 	heal(max_hp * arena.config.heal_spell_pct + arena.config.heal_spell_flat)
@@ -642,6 +670,10 @@ func can_cast(slot: int) -> bool:
 ## Cast skill `slot` (0-2 skills, 3 ultimate). `aim` may hold "dir" (+ "mag" 0..1) for manual
 ## aiming, "target" (a Unit) or "point". Empty = auto-aim at the best target.
 func cast(slot: int, aim := {}) -> bool:
+	# net: in CLIENT mode the server validates cooldowns/mana; always forward the intent.
+	if _net_client_input():
+		NetClient.instance.send_cast(slot, aim)
+		return true
 	if not can_cast(slot):
 		return false
 	var ab: AbilityData = data.abilities[slot]
