@@ -12,6 +12,7 @@ var slot_labels: Array[Label] = []
 var pick_label: Label
 var ready_btn: Button
 var start_btn: Button
+var retry_btn: Button
 var _selected_pick := -1
 var _is_ready := false
 var cfg: MatchConfig
@@ -39,8 +40,9 @@ func _wire_signals() -> void:
 	client.connected.connect(_on_connected)
 	client.disconnected.connect(_on_disconnected)
 	client.lobby_updated.connect(_on_lobby)
-	client.rejected.connect(_on_rejected)
+	# logged runs before rejected so the friendly REJECT text is not overwritten.
 	client.logged.connect(_on_logged)
+	client.rejected.connect(_on_rejected)
 	client.match_started.connect(_on_match_started)
 
 
@@ -160,6 +162,11 @@ func _build_ui() -> void:
 	start_btn = MatchHud.make_button("START MATCH", Color("d0762f"), 260.0)
 	start_btn.pressed.connect(_on_start)
 	actions.add_child(start_btn)
+	# net: shown after REJECT 4 (post-match window) instead of dying / silently hanging.
+	retry_btn = MatchHud.make_button("RETRY", Color("2f7d9d"), 150.0)
+	retry_btn.pressed.connect(_on_retry)
+	retry_btn.visible = false
+	actions.add_child(retry_btn)
 	var back := MatchHud.make_button("Back", Color("4a4f63"), 150.0)
 	back.pressed.connect(func() -> void:
 		if client != null:
@@ -183,10 +190,14 @@ func _on_connected() -> void:
 	status.text = "Connected. Joining..."
 	client.send_hello("player")
 	connect_btn.disabled = true
+	retry_btn.visible = false
 
 
 func _on_disconnected() -> void:
-	status.text = "Disconnected"
+	if retry_btn.visible:
+		status.text = "Connection closed — tap Retry when the match ends"
+	else:
+		status.text = "Disconnected"
 	connect_btn.disabled = false
 	_is_ready = false
 	_refresh()
@@ -205,10 +216,24 @@ func _on_rejected(code: int) -> void:
 		1: "Room is full",
 		2: "Version mismatch",
 		3: "Only the host can start",
-		4: "Match already running",
+		4: "Match in progress — please wait",
 	}
 	status.text = "Rejected: " + str(why.get(code, "code %d" % code))
 	connect_btn.disabled = false
+	# The server drops rejected peers after a short flush delay; let the player retry.
+	retry_btn.visible = true
+
+
+func _on_retry() -> void:
+	if client == null:
+		return
+	retry_btn.visible = false
+	var target := address.text.strip_edges()
+	var parts := target.split(":", true, 1)
+	var host := parts[0] if parts.size() > 0 and parts[0] != "" else NetClient.DEFAULT_HOST
+	var port := int(parts[1]) if parts.size() > 1 and parts[1].is_valid_int() else NetClient.DEFAULT_PORT
+	status.text = "Retrying %s:%d..." % [host, port]
+	client.connect_to(host, port)
 
 
 func _on_logged(text: String) -> void:

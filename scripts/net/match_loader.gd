@@ -16,6 +16,11 @@ var local_net_id := 0
 var local_team := 0
 var local_pick := -1
 var _pending_kills: Array = []
+## After MATCH_OVER: wait for the server's new LOBBY (it broadcasts one ~5s later). The
+## fallback timer covers a server that never sends it.
+const POST_MATCH_FALLBACK := 6.5
+var _post_timer := -1.0
+var _leaving := false
 
 
 func _ready() -> void:
@@ -26,6 +31,14 @@ func _ready() -> void:
 	client.match_over.connect(_on_match_over)
 	client.kill_event.connect(_on_kill)
 	client.cast_fx.connect(_on_cast_fx)
+	client.lobby_updated.connect(_on_lobby_updated)
+
+
+func _process(delta: float) -> void:
+	if _post_timer > 0.0:
+		_post_timer -= delta
+		if _post_timer <= 0.0:
+			_go_lobby(true)
 
 
 ## Drops the current match (explicit disconnect). The scene tree owns the actual navigation.
@@ -64,8 +77,45 @@ func _on_match_started(data: Dictionary) -> void:
 	if old != null and old != a:
 		old.queue_free()
 	client.arena = a
+	_leaving = false
+	_post_timer = -1.0
+	a.tree_exiting.connect(_on_arena_exiting)
 	print("net: MATCH_START dawn=%s dusk=%s team=%d pick=%d" %
 			[data.get("dawn", []), data.get("dusk", []), local_team, local_pick])
+
+
+## Keeps NetClient from holding a freed Arena when the scene changes outside our control
+## (pause menu -> Main Menu, editor stop, ...).
+func _on_arena_exiting() -> void:
+	if client != null and client.arena == arena:
+		client.arena = null
+	arena = null
+	local_net_id = 0
+	_post_timer = -1.0
+
+
+func _on_lobby_updated(_lobby: Dictionary) -> void:
+	# The matching server broadcasts LOBBY ~5s after MATCH_OVER. Defer the scene switch so it
+	# never runs inside SceneMultiplayer.poll().
+	if arena != null and arena.over and not _leaving:
+		_go_lobby.call_deferred(false)
+
+
+## Leaves the match scene but keeps the ENet connection (so the next lobby is instant).
+## `disconnect_first` is the fallback when the server never sent a fresh LOBBY.
+func _go_lobby(disconnect_first: bool) -> void:
+	if _leaving:
+		return
+	if not disconnect_first and (arena == null or not arena.over):
+		return
+	_leaving = true
+	_post_timer = -1.0
+	if disconnect_first and client != null:
+		client.disconnect_from()
+	if client != null:
+		client.leave_match()
+	if is_inside_tree():
+		get_tree().change_scene_to_file("res://scenes/net_lobby.tscn")
 
 
 ## Roster indices from MATCH_START -> HeroData, keeping the wire order (team slot order).
@@ -165,6 +215,11 @@ func _flush_kills() -> void:
 				arena.feed.emit("%s slain by %s" % [(victim as Unit).display_name, (killer as Unit).display_name], score_team)
 			else:
 				arena.feed.emit("%s slain" % (victim as Unit).display_name, score_team)
+			# Per-hero K/D from the reliable KILL stream (assists stay 0 in the MVP).
+			if killer is Hero:
+				(killer as Hero).kills += 1
+			if victim is Hero:
+				(victim as Hero).deaths += 1
 		elif keep.size() < 16:
 			keep.append(pair)
 	_pending_kills = keep
@@ -177,6 +232,7 @@ func _on_match_over(data: Dictionary) -> void:
 	arena.winner = int(data.get("winner", 0))
 	arena.end_reason = str(data.get("reason", ""))
 	arena.match_over.emit(arena.winner)
+	_post_timer = POST_MATCH_FALLBACK
 	print("net: MATCH_OVER winner=%d reason=%s" % [arena.winner, arena.end_reason])
 
 

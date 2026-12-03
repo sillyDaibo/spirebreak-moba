@@ -119,6 +119,17 @@ func _on_over(winner: int) -> void:
 	_show_result(winner)
 
 
+## net: online result screen goes back to the network lobby, never a local restart.
+func _play_again() -> void:
+	var client := NetClient.instance
+	if client != null and is_instance_valid(client) and client.arena == arena:
+		arena = null
+		client.leave_match()
+		get_tree().change_scene_to_file("res://scenes/net_lobby.tscn")
+		return
+	_game().restart_match()
+
+
 func _show_result(winner: int) -> void:
 	for c in result_box.get_children():
 		c.queue_free()
@@ -160,7 +171,7 @@ func _show_result(winner: int) -> void:
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	row.add_theme_constant_override("separation", 20)
 	var again := make_button("Play Again", Color("2f9d5a"), 240.0)
-	again.pressed.connect(func() -> void: _game().restart_match())
+	again.pressed.connect(_play_again)
 	row.add_child(again)
 	var menu := make_button("Main Menu", Color("4a4f63"), 240.0)
 	menu.pressed.connect(func() -> void: _game().goto_title())
