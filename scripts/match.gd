@@ -29,7 +29,29 @@ var overlay: WorldOverlay = null
 @onready var hud = $HUD
 
 var headless := false
+## LOCAL = single player, SERVER = authoritative sim, CLIENT = snapshot consumer (no _step).
+var mode: int = NetMode.Mode.LOCAL
 var time := 0.0
+## Server tick counter (snapshot header). Does not affect simulation.
+var net_tick := 0
+## Replication id allocator and lookup (server assigns, client rebuilds).
+var net_id_next := 0
+var by_net_id := {}
+var _local_player_net_id := 0
+## CLIENT interpolation history (receipt time + net_id -> record).
+const CLIENT_INTERP_DELAY := 0.1
+var _snapshots: Array = []
+var _miss := {}
+## CLIENT: units removed from the snapshot stay a moment so WorldView can play their death.
+var _pending_free: Array = []
+## SERVER command inbox: player_net_id -> Array[Dictionary].
+var _cmd_queue := {}
+var _cmd_seen := {}
+## Number of structures the map scene contributes (they get the first net_ids).
+var _map_structure_count := 0
+## Heroes in net_id order: dawn lineup then dusk lineup (see _net_hero_data).
+var _hero_net_order: Array = []
+var _hud_ready := false
 var units: Array[Unit] = []
 var heroes: Array[Hero] = []
 var structures: Array[Structure] = []
@@ -77,21 +99,66 @@ func _ready() -> void:
 	if config == null:
 		config = load("res://data/match_config.tres")
 	_build_lane()
-	for s in map.get_structures():
-		s.arena = self
-		units.append(s)
-		structures.append(s)
+	_map_structure_count = map.get_structures().size()
+	var teams := _lineup_teams()
+	var dawn: Array = teams["dawn"]
+	var dusk: Array = teams["dusk"]
+	_hero_net_order.clear()
+	_hero_net_order.append_array(dawn)
+	_hero_net_order.append_array(dusk)
+	if mode != NetMode.Mode.CLIENT:
+		for s in map.get_structures():
+			s.arena = self
+			units.append(s)
+			structures.append(s)
+			_assign_net_id(s)
 	shrine_pos = map.shrine_pos()
 	var ci := 0
 	for p in map.camp_positions():
 		var big := map.is_big_camp(ci)
 		camps.append({"pos": p, "respawn_t": 0.0, "index": ci, "big": big})
 		ci += 1
+	if mode != NetMode.Mode.CLIENT:
+		for i in dawn.size():
+			_spawn_hero(dawn[i], 0, i == 0, i)
+		for i in dusk.size():
+			_spawn_hero(dusk[i], 1, false, i)
+		_update_structure_locks()
+	wave_t = config.first_wave_time
+	if mode == NetMode.Mode.CLIENT:
+		# No spawns / no step: units arrive through hydrate_snapshot().
+		if not headless:
+			_build_view()
+		return
+	if player != null:
+		cam_focus = player.position
+	if not headless:
+		if mode == NetMode.Mode.SERVER:
+			_disable_2d_presentation()
+		else:
+			_build_view()
+	var game := get_node_or_null("/root/Game")
+	if game != null:
+		if game.debug_args.has("autopilot") and player != null:
+			player.autopilot = true
+		if game.debug_args.has("speed"):
+			sim_substeps = maxi(1, int(game.debug_args["speed"]))
+	if hud != null and hud.has_method("setup") and not headless and mode != NetMode.Mode.SERVER:
+		hud.setup(self)
+		_hud_ready = true
+	if not headless and mode != NetMode.Mode.SERVER:
+		var sfx := get_node_or_null("/root/Sfx")
+		if sfx != null:
+			sfx.play_music(config.match_music, config.match_music_db)
+
+
+## Resolves the teams for this match (player lineup from Game, else the config defaults).
+func _lineup_teams() -> Dictionary:
+	var dawn: Array = []
+	var dusk: Array = []
 	var game0 := get_node_or_null("/root/Game")
 	if lineup.is_empty() and game0 != null and not game0.next_lineup.is_empty():
 		lineup = game0.next_lineup
-	var dawn: Array = []
-	var dusk: Array = []
 	if not lineup.is_empty():
 		dawn = lineup["dawn"]
 		dusk = lineup["dusk"]
@@ -99,27 +166,14 @@ func _ready() -> void:
 		dawn = [config.player_hero]
 		dawn.append_array(config.dawn_bots)
 		dusk = config.dusk_bots
-	for i in dawn.size():
-		_spawn_hero(dawn[i], 0, i == 0, i)
-	for i in dusk.size():
-		_spawn_hero(dusk[i], 1, false, i)
-	_update_structure_locks()
-	wave_t = config.first_wave_time
-	cam_focus = player.position
-	if not headless:
-		_build_view()
-	var game := get_node_or_null("/root/Game")
-	if game != null:
-		if game.debug_args.has("autopilot"):
-			player.autopilot = true
-		if game.debug_args.has("speed"):
-			sim_substeps = maxi(1, int(game.debug_args["speed"]))
-	if hud != null and hud.has_method("setup") and not headless:
-		hud.setup(self)
-	if not headless:
-		var sfx := get_node_or_null("/root/Sfx")
-		if sfx != null:
-			sfx.play_music(config.match_music, config.match_music_db)
+	return {"dawn": dawn, "dusk": dusk}
+
+
+## Hides the 2D presentation on a non-headless server (the sim keeps calling step() directly).
+func _disable_2d_presentation() -> void:
+	for n in [map, ground_root, units_root, air_root, fx]:
+		n.visible = false
+		n.process_mode = Node.PROCESS_MODE_DISABLED
 
 
 func _build_lane() -> void:
@@ -161,11 +215,18 @@ func _build_lane() -> void:
 		creep_path[k] = cp
 
 
+func _assign_net_id(u: Unit) -> void:
+	net_id_next += 1
+	u.net_id = net_id_next
+	by_net_id[net_id_next] = u
+
+
 func _spawn_hero(d: HeroData, team: int, is_player: bool, idx: int) -> void:
 	var h := Hero.new()
 	h.setup(d, team, self, is_player)
 	h.position = map.fountain_pos(team) + Vector2.from_angle(idx * 2.1 + 0.4) * 70.0
 	h.name = ("Player_" if is_player else "Bot_") + str(d.id) + "_" + str(team) + "_" + str(idx)
+	_assign_net_id(h)
 	units_root.add_child(h)
 	units.append(h)
 	heroes.append(h)
@@ -173,9 +234,347 @@ func _spawn_hero(d: HeroData, team: int, is_player: bool, idx: int) -> void:
 		player = h
 
 
+# ---------------- network seams ----------------
+
+## LOCAL drives its only hero from the keyboard; SERVER input arrives as commands.
+func player_input_enabled() -> bool:
+	return mode == NetMode.Mode.LOCAL
+
+
+## SERVER: queue one client command. The queue is drained at the start of the next tick,
+## at most NetCommands.MAX_PER_TICK commands per player.
+func apply_command(player_net_id: int, cmd: Dictionary) -> void:
+	if mode != NetMode.Mode.SERVER or player_net_id == 0:
+		return
+	if not NetCommands.validate(cmd):
+		return
+	var seen := int(_cmd_seen.get(player_net_id, 0))
+	if not NetCommands.rate_ok(seen):
+		return
+	_cmd_seen[player_net_id] = seen + 1
+	if not _cmd_queue.has(player_net_id):
+		_cmd_queue[player_net_id] = []
+	_cmd_queue[player_net_id].append(cmd)
+
+
+func _consume_commands() -> void:
+	for pid in _cmd_queue.keys():
+		var u: Unit = by_net_id.get(pid)
+		if u is Hero:
+			for cmd in _cmd_queue[pid]:
+				(u as Hero).apply_command(cmd)
+	_cmd_queue.clear()
+	_cmd_seen.clear()
+
+
+## SERVER: the whole authoritative state as one snapshot packet.
+func build_snapshot() -> PackedByteArray:
+	var records: Array = []
+	for u in units:
+		if u == null or not is_instance_valid(u) or u.net_id <= 0:
+			continue
+		records.append(_snapshot_record(u))
+	return NetProtocol.encode_snapshot(net_tick, records)
+
+
+func _snapshot_record(u: Unit) -> Dictionary:
+	var flags := 0
+	if u.alive:
+		flags |= NetProtocol.FLAG_ALIVE
+	if u.stun_t > 0.0:
+		flags |= NetProtocol.FLAG_STUNNED
+	var level := 1
+	var mana_pct := 0
+	var gold := 0
+	var cds := [0, 0, 0, 0]
+	var facing := 0
+	if u is Hero:
+		var h := u as Hero
+		level = h.level
+		mana_pct = clampi(roundi(255.0 * h.mana / maxf(h.max_mana, 1.0)), 0, 255)
+		gold = clampi(h.gold, 0, 65535)
+		if h.recall_t > 0.0:
+			flags |= NetProtocol.FLAG_RECALLING
+		if h.attack_command or h.anim_t > 0.0:
+			flags |= NetProtocol.FLAG_ATTACKING
+		for i in 4:
+			cds[i] = clampi(ceili(h.cds[i] / 0.1), 0, 255)
+		facing = clampi(roundi(h.facing.angle() * 128.0 / PI), -128, 127)
+	return {
+		"net_id": u.net_id,
+		"kind": int(u.kind),
+		"team": u.team,
+		"x": roundi(u.position.x / NetCommands.POS_SCALE),
+		"y": roundi(u.position.y / NetCommands.POS_SCALE),
+		"hp": clampi(roundi(u.hp), 0, 65535),
+		"max_hp": clampi(roundi(u.max_hp), 1, 65535),
+		"mana_pct": mana_pct,
+		"level": level,
+		"flags": flags,
+		"facing": facing,
+		"gold": gold,
+		"cds": cds,
+	}
+
+
+## CLIENT: replace presentation state with an authoritative snapshot. Unknown net_ids are
+## created through the normal setup() paths; ids missing for 5 snapshots are removed.
+func hydrate_snapshot(bytes: PackedByteArray) -> void:
+	if mode != NetMode.Mode.CLIENT:
+		return
+	var snap := NetProtocol.decode_snapshot(bytes)
+	if snap.is_empty():
+		return
+	var now := Time.get_ticks_msec() / 1000.0
+	var recs := {}
+	for r in snap["records"]:
+		recs[int(r["net_id"])] = r
+	_snapshots.append({"t": now, "tick": int(snap["tick"]), "rec": recs})
+	while _snapshots.size() > 16:
+		_snapshots.pop_front()
+	while _snapshots.size() > 2 and now - float(_snapshots[0]["t"]) > 1.0:
+		_snapshots.pop_front()
+	for id in recs.keys():
+		_miss.erase(id)
+		var r: Dictionary = recs[id]
+		var u: Unit = by_net_id.get(id)
+		if u == null or not is_instance_valid(u):
+			u = _create_net_unit(r)
+			if u == null:
+				continue
+		_apply_snapshot_record(u, r)
+	for id in by_net_id.keys():
+		if recs.has(id):
+			continue
+		_miss[id] = int(_miss.get(id, 0)) + 1
+		if int(_miss[id]) >= 5:
+			_remove_net_unit(id)
+
+
+func _create_net_unit(r: Dictionary) -> Unit:
+	var id := int(r["net_id"])
+	var kind := int(r["kind"])
+	var team := int(r["team"])
+	var pos := NetCommands.dequantize_pos(int(r["x"]), int(r["y"]))
+	var u: Unit = null
+	match kind:
+		Unit.Kind.HERO:
+			var data := _net_hero_data(id)
+			if data == null:
+				return null
+			var h := Hero.new()
+			h.setup(data, team, self, id == _local_player_net_id)
+			h.position = pos
+			h.name = "NetHero_%d" % id
+			units_root.add_child(h)
+			units.append(h)
+			heroes.append(h)
+			u = h
+		Unit.Kind.CREEP:
+			var c := Creep.new()
+			c.setup(config.creep_melee, team, self, creep_path[team], 1.0, false)
+			c.position = pos
+			c.name = "NetCreep_%d" % id
+			units_root.add_child(c)
+			units.append(c)
+			u = c
+		Unit.Kind.STRUCTURE:
+			var s := Structure.new()
+			# Structures are the first net_ids, in map scene order (same on both ends).
+			var srcs := map.get_structures()
+			var idx := id - 1
+			if idx >= 0 and idx < srcs.size():
+				var src := srcs[idx] as Structure
+				s.team_id = src.team_id
+				s.tier = src.tier
+				s.stats = src.stats
+			s.position = pos
+			s.name = "NetStructure_%d" % id
+			units_root.add_child(s)
+			s.team = team
+			units.append(s)
+			structures.append(s)
+			u = s
+		Unit.Kind.NEUTRAL:
+			if config.camp_monster == null:
+				return null
+			var m := NeutralMob.new()
+			m.setup(config.camp_monster, self, pos)
+			m.name = "NetNeutral_%d" % id
+			units_root.add_child(m)
+			units.append(m)
+			neutrals.append(m)
+			u = m
+		_:
+			return null
+	u.net_id = id
+	by_net_id[id] = u
+	if u is Hero and id == _local_player_net_id:
+		player = u
+		u.is_player = true
+		cam_focus = u.position
+		_setup_client_hud()
+	return u
+
+
+## Net_id layout is deterministic: structures first (map order), then heroes
+## (dawn lineup, then dusk lineup). Snapshot records carry no data_id, so the client
+## recovers the hero from that order (see the report's known gap).
+func _net_hero_data(net_id: int) -> HeroData:
+	var idx := net_id - _map_structure_count - 1
+	if idx >= 0 and idx < _hero_net_order.size():
+		var d: HeroData = _hero_net_order[idx]
+		if d != null:
+			return d
+	if config.player_hero != null:
+		return config.player_hero
+	return config.roster[0] if not config.roster.is_empty() else null
+
+
+func _apply_snapshot_record(u: Unit, r: Dictionary) -> void:
+	u.position = NetCommands.dequantize_pos(int(r["x"]), int(r["y"]))
+	var flags := int(r["flags"])
+	u.alive = (flags & NetProtocol.FLAG_ALIVE) != 0
+	u.stun_t = 0.2 if (flags & NetProtocol.FLAG_STUNNED) != 0 else 0.0
+	if u is Hero:
+		var h := u as Hero
+		var lvl := maxi(int(r["level"]), 1)
+		if h.level != lvl:
+			h.level = lvl
+			h._recalc_stats()
+		h.max_hp = maxf(float(int(r["max_hp"])), 1.0)
+		h.hp = clampf(float(int(r["hp"])), 0.0, h.max_hp)
+		h.mana = h.max_mana * float(int(r["mana_pct"])) / 255.0
+		h.gold = int(r["gold"])
+		h.facing = Vector2.from_angle(int(r["facing"]) * PI / 128.0)
+		h.recall_t = config.recall_time if (flags & NetProtocol.FLAG_RECALLING) != 0 else 0.0
+		h.anim_t = 0.15 if (flags & NetProtocol.FLAG_ATTACKING) != 0 else 0.0
+		var cds: Array = r["cds"]
+		for i in 4:
+			h.cds[i] = float(int(cds[i])) * 0.1
+		h.visible = h.alive
+	else:
+		u.max_hp = maxf(float(int(r["max_hp"])), 1.0)
+		u.hp = clampf(float(int(r["hp"])), 0.0, u.max_hp)
+		u.visible = true
+
+
+func _remove_net_unit(id: int) -> void:
+	var u: Unit = by_net_id.get(id)
+	by_net_id.erase(id)
+	_miss.erase(id)
+	if u == null or not is_instance_valid(u):
+		return
+	units.erase(u)
+	if u is Hero:
+		heroes.erase(u)
+		if player == u:
+			player = null
+	elif u is Structure:
+		structures.erase(u)
+	elif u is NeutralMob:
+		neutrals.erase(u)
+	u.alive = false
+	if u is Hero:
+		_detach_view_unit(u)
+	# Let WorldView run its death animation before the node disappears (the visual still
+	# holds a reference to the unit for one to two frames).
+	_pending_free.append({"unit": u, "t": 0.8})
+
+
+## Removes the 3D visual of `u` (used when a hero disappears for good; HeroVis has no
+## self-removal path and would otherwise touch the freed node).
+func _detach_view_unit(u: Unit) -> void:
+	if view == null:
+		return
+	var key := u.get_instance_id()
+	if not view.visuals.has(key):
+		return
+	var v = view.visuals[key]
+	view.visuals.erase(key)
+	if v != null and is_instance_valid(v):
+		v.queue_free()
+
+
+func _free_pending(delta: float) -> void:
+	if _pending_free.is_empty():
+		return
+	var keep: Array = []
+	for e in _pending_free:
+		var u = e["unit"]
+		if not is_instance_valid(u):
+			continue
+		var t: float = float(e["t"]) - delta
+		if t <= 0.0:
+			u.queue_free()
+		else:
+			e["t"] = t
+			keep.append(e)
+	_pending_free = keep
+
+
+## CLIENT: interpolate positions between the two snapshots around `now - 100ms`.
+func _interpolate_units() -> void:
+	if _snapshots.is_empty():
+		return
+	var render_t := Time.get_ticks_msec() / 1000.0 - CLIENT_INTERP_DELAY
+	var a: Dictionary = _snapshots[0]
+	var b: Dictionary = a
+	for i in range(_snapshots.size() - 1):
+		var s0: Dictionary = _snapshots[i]
+		var s1: Dictionary = _snapshots[i + 1]
+		if float(s0["t"]) <= render_t and render_t <= float(s1["t"]):
+			a = s0
+			b = s1
+			break
+		if render_t > float(s1["t"]):
+			a = s1
+			b = s1
+	var alpha := 0.0
+	if a != b:
+		var span: float = float(b["t"]) - float(a["t"])
+		alpha = clampf((render_t - float(a["t"])) / maxf(span, 0.0001), 0.0, 1.0)
+	var ra: Dictionary = a["rec"]
+	var rb: Dictionary = b["rec"]
+	for id in by_net_id.keys():
+		var u: Unit = by_net_id.get(id)
+		if u == null or not is_instance_valid(u):
+			continue
+		var r1 = rb.get(id)
+		if r1 == null:
+			continue
+		var r0 = ra.get(id, r1)
+		var p0 := NetCommands.dequantize_pos(int(r0["x"]), int(r0["y"]))
+		var p1 := NetCommands.dequantize_pos(int(r1["x"]), int(r1["y"]))
+		u.position = p0.lerp(p1, alpha)
+
+
+## CLIENT: which remote hero is "you" (enables the HUD / camera follow).
+func set_local_player_net_id(id: int) -> void:
+	_local_player_net_id = id
+	var u: Unit = by_net_id.get(id)
+	if u is Hero:
+		if player != null and player != u:
+			player.is_player = false
+		player = u
+		u.is_player = true
+		cam_focus = u.position
+		_setup_client_hud()
+
+
+func _setup_client_hud() -> void:
+	if _hud_ready or headless or mode != NetMode.Mode.CLIENT or hud == null:
+		return
+	if hud.has_method("setup"):
+		hud.setup(self)
+		_hud_ready = true
+
+
 # ---------------- main loop ----------------
 
 func _physics_process(delta: float) -> void:
+	if mode == NetMode.Mode.CLIENT:
+		return
 	if over:
 		return
 	for i in sim_substeps:
@@ -185,7 +584,12 @@ func _physics_process(delta: float) -> void:
 
 
 func _process(delta: float) -> void:
+	if mode == NetMode.Mode.CLIENT:
+		_free_pending(delta)
+		_interpolate_units()
 	if player == null:
+		if mode == NetMode.Mode.CLIENT:
+			cam_focus = map.map_size * 0.5
 		return
 	var target := player.position if player.alive else cam_focus
 	if look_override != Vector2.INF:
@@ -223,6 +627,9 @@ func _build_view() -> void:
 
 
 func _step(dt: float) -> void:
+	net_tick += 1
+	if mode == NetMode.Mode.SERVER:
+		_consume_commands()
 	time += dt
 	wave_t -= dt
 	if wave_t <= 0.0:
@@ -279,6 +686,7 @@ func _spawn_wave() -> void:
 			c.position = path[0] - dir * (i * 34.0) + dir.orthogonal() * randf_range(-20, 20)
 			c.offset = dir.orthogonal() * randf_range(-40.0, 40.0)
 			c.wp = 1
+			_assign_net_id(c)
 			units_root.add_child(c)
 			units.append(c)
 
@@ -401,6 +809,7 @@ func _camps(dt: float) -> void:
 				var off := Vector2.from_angle(i * TAU / maxf(n, 1) + 0.6) * (46.0 if big else 34.0)
 				m.setup(stats, self, camp["pos"] + off)
 				m.camp_index = camp["index"]
+				_assign_net_id(m)
 				units_root.add_child(m)
 				units.append(m)
 				neutrals.append(m)
@@ -610,6 +1019,7 @@ func on_unit_died(u: Unit, killer: Unit) -> void:
 			else:
 				_share_xp(u, u.bounty_xp, u.team)
 			units.erase(u)
+			by_net_id.erase(u.net_id)
 			if u is NeutralMob:
 				neutrals.erase(u)
 			u.queue_free()

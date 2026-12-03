@@ -334,6 +334,80 @@ func cast_heal() -> bool:
 	return true
 
 
+## Applies one decoded network command. This is the server-side input path: it calls the
+## same APIs the HUD and BotBrain use, so a networked hero behaves exactly like a local one.
+func apply_command(cmd: Dictionary) -> void:
+	if arena == null:
+		return
+	match int(cmd.get("type", 0)):
+		NetCommands.MOVE:
+			var d := NetCommands.move_vector(int(cmd.get("dx", 0)), int(cmd.get("dy", 0)))
+			input_move = d
+			if d != Vector2.ZERO:
+				has_move_point = false
+				attack_command = false
+		NetCommands.ATTACK:
+			var tid := int(cmd.get("target_net_id", 0))
+			if tid == 0:
+				press_attack()
+			else:
+				var target = arena.by_net_id.get(tid)
+				if target is Unit:
+					command_attack(target)
+		NetCommands.STOP:
+			command_stop()
+		NetCommands.CAST:
+			cast(int(cmd.get("slot", -1)), _aim_from_command(cmd))
+		NetCommands.ITEM:
+			use_item(_aim_from_command(cmd))
+		NetCommands.RECALL:
+			start_recall()
+		NetCommands.HEAL:
+			cast_heal()
+		NetCommands.BUY:
+			_buy_catalog_index(int(cmd.get("catalog_index", -1)))
+		NetCommands.SKILL_UP:
+			_spend_skill_point(int(cmd.get("slot", -1)))
+
+
+## Command aim -> the dictionaries cast()/use_item() already accept.
+## x/y are a world point (px/4 on the wire); AIM_DIR turns it into a direction from the hero.
+func _aim_from_command(cmd: Dictionary) -> Dictionary:
+	var aim := int(cmd.get("aim", NetCommands.AIM_NONE))
+	if aim == NetCommands.AIM_NONE:
+		return {}
+	var point := NetCommands.dequantize_pos(int(cmd.get("x", 0)), int(cmd.get("y", 0)))
+	if aim == NetCommands.AIM_TARGET:
+		var target = arena.by_net_id.get(int(cmd.get("target", 0)))
+		if target is Unit and valid(target):
+			return {"target": target}
+		return {}
+	if aim == NetCommands.AIM_DIR:
+		var dir := point - position
+		if dir.length() > 0.01:
+			return {"dir": dir.normalized()}
+		return {}
+	return {"point": point}
+
+
+func _buy_catalog_index(index: int) -> void:
+	var cat := arena.config.item_catalog
+	if cat == null or index < 0:
+		return
+	var items := cat.all_items()
+	if index < items.size():
+		Shop.buy(self, items[index])
+
+
+func _spend_skill_point(slot: int) -> void:
+	if slot < 0 or slot > 3 or skill_points <= 0 or slot >= data.abilities.size():
+		return
+	if ranks[slot] >= max_rank(slot):
+		return
+	ranks[slot] += 1
+	skill_points -= 1
+
+
 # ---------------- per-tick update ----------------
 
 func step(dt: float) -> void:
@@ -365,7 +439,7 @@ func step(dt: float) -> void:
 		return
 	if is_bot_controlled():
 		brain.think(dt)
-	else:
+	elif arena.player_input_enabled():
 		_read_player_input()
 	if recall_t > 0.0:
 		if input_move != Vector2.ZERO or attack_command or has_move_point:

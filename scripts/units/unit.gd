@@ -10,6 +10,8 @@ const NEUTRAL_TEAM := 2
 
 var team := DAWN
 var kind := Kind.CREEP
+## Match-unique id assigned by the server (0 = not replicated).
+var net_id := 0
 var arena: Arena
 var display_name := ""
 var max_hp := 100.0
