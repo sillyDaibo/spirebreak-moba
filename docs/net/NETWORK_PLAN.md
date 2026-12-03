@@ -49,7 +49,7 @@
 │   ├─ 每个玩家的 Command 队列 -> Hero.apply_command  │
 │   ├─ 空位 BotBrain                                  │
 │   └─ 20Hz 广播 Snapshot                             │
-│  可靠事件：MATCH_START / MATCH_OVER / CAST_FX      │
+│  事件：MATCH_START / MATCH_OVER / KILL / FX      │
 └────────────────────────────────────────────────────┘
 ```
 
@@ -172,12 +172,23 @@ net_id 顺序，并打印 warning。
 统一格式：`u8 event_type, u8 version = 1, payload`（little endian）。解码失败、事件类型不符
 或版本不是 1 时返回 `null`。
 
-| id | 事件 | payload |
-|---|---|---|
-| `0x10` | `MATCH_START` | `u32 tick, u8 dawn_count, u8 dusk_count, dawn_count × u8, dusk_count × u8`（各 u8 为 roster 下标） |
-| `0x11` | `MATCH_OVER` | `u8 winner, u8 reason_len, reason_len × u8`（UTF-8 reason） |
-| `0x12` | `CAST_FX` | `u16 net_id, u8 slot, i16 x, i16 y`（x, y = px / 4） |
-| `0x13` | `KILL` | `u16 killer_net_id, u16 victim_net_id`（0 = 无击杀者） |
+| id | 事件 | payload | 传输 |
+|---|---|---|---|
+| `0x10` | `MATCH_START` | `u32 tick, u8 dawn_count, u8 dusk_count, dawn_count × u8, dusk_count × u8`（各 u8 为 roster 下标） | reliable |
+| `0x11` | `MATCH_OVER` | `u8 winner, u8 reason_len, reason_len × u8`（UTF-8 reason） | reliable |
+| `0x12` | `CAST_FX` | `u16 net_id, u8 slot, u8 kind, i16 x, i16 y, i16 dx, i16 dy, u16 radius, u16 duration_ms, u16 delay_ms` | unreliable |
+| `0x13` | `KILL` | `u16 killer_net_id, u16 victim_net_id`（0 = 无击杀者） | reliable |
+| `0x14` | `SHOT` | `u16 src_net_id, u16 target_net_id, u8 style, i16 dx, i16 dy` | unreliable |
+| `0x15` | `IMPACT` | `u16 src_net_id, i16 x, i16 y, u8 kind, u16 radius` | unreliable |
+
+FX 事件（`0x12`/`0x14`/`0x15`）是**纯表现**，允许丢失；服务端用 unreliable 广播，客户端
+丢失时只是少一个视觉，不影响状态。
+
+- `CAST_FX.kind`：`0` area，`1` line，`2` ring，`3` beam，`4` slash，`5` other。
+- `SHOT.style`：`0` bolt，`1` arrow，`2` tower，`3` siege，`4` orb。
+  `target_net_id != 0` 表示追踪弹，否则按 `dx,dy`（方向 ×1000）直线飞行。
+- `IMPACT.kind`：`0` hit，`1` boom，`2` death，`3` heal。
+- 坐标统一 `px / 4`；`radius` 同样是 `px / 4`；`duration_ms`/`delay_ms` 为毫秒。
 
 ---
 
