@@ -6,11 +6,14 @@ extends SceneTree
 var _checks := 0
 var _fail := 0
 
+const NetSnapshotAssembler := preload("res://scripts/net/snapshot_assembler.gd")
+
 
 func _initialize() -> void:
 	_test_commands()
 	_test_command_batch()
 	_test_snapshot()
+	_test_snapshot_chunks()
 	_test_events()
 	_test_lobby_messages()
 	_test_invalid_packets()
@@ -79,6 +82,7 @@ func _test_snapshot() -> void:
 	var eback := NetProtocol.decode_snapshot(empty)
 	_check_eq(int(eback.get("tick", -1)), 0, "empty snapshot tick")
 	_check_eq(eback.get("records", null), [], "empty snapshot records")
+	_check_eq(int(eback.get("chunk_count", -1)), 1, "empty snapshot chunk count")
 
 	var records := [
 		{
@@ -109,6 +113,121 @@ func _test_snapshot() -> void:
 	_check_eq(got.size(), records.size(), "snapshot count")
 	for i in records.size():
 		_check_eq(got[i], records[i], "snapshot record %d" % i)
+
+
+func _test_snapshot_chunks() -> void:
+	var records := _snapshot_records(70)
+	var chunks := NetProtocol.encode_snapshot_chunks(7, records)
+	_check_eq(chunks.size(), 2, "70 records -> 2 chunks")
+	var total := 0
+	for i in chunks.size():
+		var bytes: PackedByteArray = chunks[i]
+		_check(bytes.size() <= 1392, "chunk %d below MTU (%d B)" % [i, bytes.size()])
+		_check(bytes.size() <= 1306, "chunk %d below 48-record budget (%d B)" % [i, bytes.size()])
+		var meta := NetProtocol.decode_snapshot_meta(bytes)
+		_check(not meta.is_empty(), "chunk %d meta decodes" % i)
+		if meta.is_empty():
+			continue
+		_check_eq(int(meta["tick"]), 7, "chunk %d tick" % i)
+		_check_eq(int(meta["chunk_index"]), i, "chunk %d index" % i)
+		_check_eq(int(meta["chunk_count"]), 2, "chunk %d count" % i)
+		_check_eq(bytes.size(), NetProtocol.SNAPSHOT_HEADER_SIZE
+				+ int(meta["count"]) * NetProtocol.SNAPSHOT_RECORD_SIZE, "chunk %d size" % i)
+		total += int(meta["count"])
+	_check_eq(total, 70, "chunk record total")
+
+	var exactly := NetProtocol.encode_snapshot_chunks(1, _snapshot_records(48))
+	_check_eq(exactly.size(), 1, "48 records -> 1 chunk")
+	var above := NetProtocol.encode_snapshot_chunks(1, _snapshot_records(49))
+	_check_eq(above.size(), 2, "49 records -> 2 chunks")
+
+	# Out of order reassembly.
+	var asm := NetSnapshotAssembler.new()
+	_check_eq(asm.push(chunks[1], 1000), PackedByteArray(), "assembler waits for chunk 0")
+	var full: PackedByteArray = asm.push(chunks[0], 1010)
+	_check(not full.is_empty(), "assembler completes out of order")
+	var decoded := NetProtocol.decode_snapshot(full)
+	_check_eq(int(decoded.get("tick", -1)), 7, "assembled tick")
+	var recs: Array = decoded.get("records", [])
+	_check_eq(recs.size(), 70, "assembled record count")
+	_check_eq(int(recs[0].get("net_id", -1)), 0, "assembled first record")
+	_check_eq(int(recs[69].get("net_id", -1)), 69, "assembled last record")
+	_check_eq(asm.frames, 1, "assembler completed frame counter")
+
+	# Duplicate chunk is harmless.
+	var dup := NetSnapshotAssembler.new()
+	dup.push(chunks[1], 2000)
+	dup.push(chunks[1], 2001)
+	_check(dup.push(chunks[0], 2002) != PackedByteArray(), "duplicate chunk tolerated")
+	_check_eq(dup.frames, 1, "duplicate chunk completes once")
+
+	# Missing chunk: timeout discards the frame, the next tick still hydrates.
+	var lossy := NetSnapshotAssembler.new()
+	lossy.push(chunks[0], 3000)
+	lossy.expire(3000 + NetSnapshotAssembler.TIMEOUT_MS + 1)
+	_check_eq(lossy.drops, 1, "missing chunk counted as a drop")
+	_check_eq(lossy.pending_frames(), 0, "missing chunk freed")
+	var next := NetProtocol.encode_snapshot_chunks(8, _snapshot_records(70))
+	_check_eq(lossy.push(next[0], 3500), PackedByteArray(), "next frame waits for chunk 1")
+	var next_full := lossy.push(next[1], 3510)
+	_check(not next_full.is_empty(), "next frame completes after the loss")
+	var next_decoded := NetProtocol.decode_snapshot(next_full)
+	_check_eq(int(next_decoded.get("tick", -1)), 8, "post-loss tick")
+	_check_eq(next_decoded.get("records", []).size(), 70, "post-loss records")
+
+	# A complete but older frame is ignored.
+	var stale := NetSnapshotAssembler.new()
+	var newer := NetProtocol.encode_snapshot_chunks(10, _snapshot_records(70))
+	var older := NetProtocol.encode_snapshot_chunks(9, _snapshot_records(70))
+	stale.push(newer[0], 4000)
+	stale.push(newer[1], 4001)
+	var old_full := stale.push(older[0], 4002)
+	old_full = stale.push(older[1], 4003)
+	_check_eq(old_full, PackedByteArray(), "stale older tick ignored")
+	_check_eq(stale.stale, 1, "stale frame counted")
+
+	# Single chunk / empty frame keeps the chunk fields and passes through.
+	var one := NetProtocol.encode_snapshot_chunks(11, _snapshot_records(5))
+	_check_eq(one.size(), 1, "small frame one chunk")
+	var one_meta := NetProtocol.decode_snapshot_meta(one[0])
+	_check_eq(int(one_meta.get("chunk_index", -1)), 0, "small frame chunk index")
+	_check_eq(int(one_meta.get("chunk_count", -1)), 1, "small frame chunk count")
+	var one_out := NetSnapshotAssembler.new().push(one[0], 5000)
+	_check_eq(one_out, one[0], "single chunk passes through unchanged")
+	var empty_chunks := NetProtocol.encode_snapshot_chunks(12, [])
+	_check_eq(empty_chunks.size(), 1, "empty frame one chunk")
+	_check_eq(empty_chunks[0].size(), NetProtocol.SNAPSHOT_HEADER_SIZE, "empty chunk header only")
+	_check(not NetSnapshotAssembler.new().push(empty_chunks[0], 5100).is_empty(), "empty frame completes")
+
+	# Bad metadata.
+	var bad_version := chunks[0].duplicate()
+	bad_version[1] = 2
+	_check_eq(NetProtocol.decode_snapshot_meta(bad_version), {}, "chunk bad version")
+	var bad_count := chunks[0].duplicate()
+	bad_count[9] = 0
+	_check_eq(NetProtocol.decode_snapshot_meta(bad_count), {}, "chunk zero count")
+	var bad_index := chunks[0].duplicate()
+	bad_index[8] = 2
+	_check_eq(NetProtocol.decode_snapshot_meta(bad_index), {}, "chunk index past count")
+	var short_chunk := chunks[0].duplicate()
+	short_chunk.resize(short_chunk.size() - 1)
+	_check_eq(NetProtocol.decode_snapshot_meta(short_chunk), {}, "chunk truncated")
+	_check_eq(NetProtocol.decode_snapshot(short_chunk), {}, "chunk truncated decode")
+	var meta_short := chunks[0].duplicate()
+	meta_short.resize(9)
+	_check_eq(NetProtocol.decode_snapshot_meta(meta_short), {}, "chunk header truncated")
+
+
+func _snapshot_records(count: int) -> Array:
+	var out: Array = []
+	for i in count:
+		out.append({
+			"net_id": i, "kind": 1, "team": i % 2, "x": i, "y": -i,
+			"hp": 100, "max_hp": 100, "mana_pct": 0, "level": 1, "flags": 1,
+			"facing": 0, "gold": 0, "cds": [0, 0, 0, 0],
+			"data_id": 0, "max_mana": 0, "move_speed": 0,
+		})
+	return out
 
 
 func _test_events() -> void:

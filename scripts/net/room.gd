@@ -42,7 +42,10 @@ var arena: Arena
 var slot_net := {}
 var net_slot := {}
 var last_snapshot_bytes := 0
+var last_snapshot_chunks := 0
+var max_snapshot_bytes := 0
 var snapshots_sent := 0
+var snapshot_chunks := 0
 var kills_sent := 0
 var casts_sent := 0
 var shots_sent := 0
@@ -195,10 +198,15 @@ func resend_inventory(slot: int) -> void:
 func _send_snapshot() -> void:
 	if server == null or arena == null:
 		return
-	var bytes := arena.build_snapshot()
-	last_snapshot_bytes = bytes.size()
+	var chunks := NetProtocol.encode_snapshot_chunks(arena.net_tick, arena.build_snapshot_records())
+	last_snapshot_bytes = 0
+	last_snapshot_chunks = chunks.size()
 	snapshots_sent += 1
-	server.broadcast(bytes, UNRELIABLE)
+	snapshot_chunks += chunks.size()
+	for bytes in chunks:
+		last_snapshot_bytes += bytes.size()
+		max_snapshot_bytes = maxi(max_snapshot_bytes, bytes.size())
+		server.broadcast(bytes, UNRELIABLE)
 
 
 ## INVENTORY: compare every hero's items with the last broadcast list. Runs at 2 Hz.
@@ -274,8 +282,9 @@ func _finish_match() -> void:
 	_finished = true
 	if server != null:
 		server.broadcast(NetProtocol.encode_match_over(arena.winner, arena.end_reason), RELIABLE)
-	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d casts=%d shots=%d cast_fx=%d impacts=%d fx_bytes=%d inventory=%d inv_bytes=%d dbg=%s" %
-			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, kills_sent, casts_sent,
+	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d chunks=%d max_chunk=%dB kills=%d casts=%d shots=%d cast_fx=%d impacts=%d fx_bytes=%d inventory=%d inv_bytes=%d dbg=%s" %
+			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, snapshot_chunks,
+			max_snapshot_bytes, kills_sent, casts_sent,
 			shots_sent, cast_fx_sent, impacts_sent, fx_bytes, inventory_sent, inventory_bytes, str(arena.dbg)])
 	finished.emit(arena.winner, arena.end_reason)
 

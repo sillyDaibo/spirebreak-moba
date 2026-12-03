@@ -280,12 +280,17 @@ func _consume_commands() -> void:
 
 ## SERVER: the whole authoritative state as one snapshot packet.
 func build_snapshot() -> PackedByteArray:
+	return NetProtocol.encode_snapshot(net_tick, build_snapshot_records())
+
+
+## SERVER: snapshot records for this tick; NetRoom chunks them for the wire.
+func build_snapshot_records() -> Array:
 	var records: Array = []
 	for u in units:
 		if u == null or not is_instance_valid(u) or u.net_id <= 0:
 			continue
 		records.append(_snapshot_record(u))
-	return NetProtocol.encode_snapshot(net_tick, records)
+	return records
 
 
 func _snapshot_record(u: Unit) -> Dictionary:

@@ -882,10 +882,14 @@ func stats() -> Dictionary:
 	var tick := 0
 	var entities := 0
 	var snap_kb := 0.0
+	var snap_chunks := 0
+	var max_chunk := 0
 	if room != null and room.arena != null:
 		tick = room.arena.net_tick
 		entities = room.arena.units.size()
 		snap_kb = room.last_snapshot_bytes / 1024.0
+		snap_chunks = room.last_snapshot_chunks
+		max_chunk = room.max_snapshot_bytes
 	return {
 		"state": state_name(),
 		"players": peers.size(),
@@ -893,6 +897,8 @@ func stats() -> Dictionary:
 		"tick": tick,
 		"entities": entities,
 		"snapshot_kb": snap_kb,
+		"snapshot_chunks": snap_chunks,
+		"max_snapshot_bytes": max_chunk,
 		"bytes_sent": bytes_sent,
 		"packets_sent": packets_sent,
 		"send_errors": send_errors,

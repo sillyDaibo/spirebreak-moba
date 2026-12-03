@@ -29,6 +29,7 @@ var opts := {
 class MiniClient extends Node:
 	const RELIABLE := MultiplayerPeer.TRANSFER_MODE_RELIABLE
 	const UNRELIABLE := MultiplayerPeer.TRANSFER_MODE_UNRELIABLE
+	const NetSnapshotAssembler := preload("res://scripts/net/snapshot_assembler.gd")
 
 	var label := ""
 	var host := HOST
@@ -58,6 +59,7 @@ class MiniClient extends Node:
 	var _last_move_ms := 0
 	var _own_pos := Vector2.ZERO
 	var _enemy_target := Vector2.ZERO
+	var _snap_asm: NetSnapshotAssembler = NetSnapshotAssembler.new()
 
 
 	func _ready() -> void:
@@ -129,6 +131,7 @@ class MiniClient extends Node:
 		if api != null:
 			api.poll()
 		var now := Time.get_ticks_msec()
+		_snap_asm.expire(now)
 		if status == "connecting" and now - _started_ms > 8000:
 			status = "failed"
 			return
@@ -242,6 +245,10 @@ class MiniClient extends Node:
 
 
 	func _on_snapshot(b: PackedByteArray) -> void:
+		var full: PackedByteArray = _snap_asm.push(b, Time.get_ticks_msec())
+		if full.is_empty():
+			return
+		b = full
 		var snap := NetProtocol.decode_snapshot(b)
 		if snap.is_empty():
 			return
@@ -545,6 +552,14 @@ func _scenario_ten_clients(with_drop: bool) -> void:
 		_check(server.resume_ok == 0 and server.resume_fail == 0, "scenario 4: no resume without a drop")
 	_check(server.send_errors == 0, "scenario 4: server send_errors == 0")
 	_check(server.api != null and server.peer != null, "scenario 4: server alive")
+	if server.room != null:
+		_check(server.room.max_snapshot_bytes <= 1392,
+				"scenario 4: snapshot chunk <= MTU (%d B)" % server.room.max_snapshot_bytes)
+		_check(server.room.max_snapshot_bytes <= 1306,
+				"scenario 4: snapshot chunk <= 48-record budget (%d B)" % server.room.max_snapshot_bytes)
+		print("SNAP chunks=%d last=%d max=%dB" %
+				[server.room.snapshot_chunks, server.room.last_snapshot_chunks,
+				server.room.max_snapshot_bytes])
 	_print_load_stats(server, wall0, cpu0)
 
 	for c in clients:
