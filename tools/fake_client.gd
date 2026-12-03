@@ -12,6 +12,7 @@ extends SceneTree
 ##   start=1         host: send START after start_delay instead of READY (0 = just READY)
 ##   start_delay=2   seconds before the host sends START
 ##   quit_delay=2000 keep polling N ms after MATCH_OVER for a clean teardown, then exit
+##   lobby_ms=0     leave after N ms if no match ever starts (lobby connect/disconnect test)
 ##   name=fake       HELLO name
 ##   timeout=2400    give up after N seconds
 ##   move_ms=50      command rate (20 Hz)
@@ -34,6 +35,7 @@ var opts := {
 	"start": "1",
 	"start_delay": "2",
 	"quit_delay": "2000",
+	"lobby_ms": "0",
 }
 
 var api: SceneMultiplayer
@@ -64,7 +66,12 @@ var max_entities := 0
 var last_entities := 0
 var last_server_tick := 0
 var kills: Array = []
+## KILL accounting mirrors the real client (match_loader): killer net_id -> team, with an
+## uncredited kill (killer 0) scored to the victim's opposing team.
 var kills_credited := 0
+var kills_unscored := 0
+var kills_by_team := [0, 0]
+var net_team := {}
 
 var seq := 0
 var cmd_tick := 0
@@ -131,6 +138,10 @@ func _process(_delta: float) -> bool:
 			return true
 		return false
 	if api == null:
+		return true
+	if int(opts["lobby_ms"]) > 0 and not match_started and now - started_ms >= int(opts["lobby_ms"]):
+		print("FAKE lobby hold done after %dms, leaving" % int(opts["lobby_ms"]))
+		quit(0)
 		return true
 	if status == "connecting" and now - connect_start_ms > 8000:
 		_fail("connect timeout")
@@ -394,6 +405,8 @@ func _on_snapshot(b: PackedByteArray) -> void:
 	last_server_tick = int(snap["tick"])
 	last_entities = snap["records"].size()
 	max_entities = maxi(max_entities, last_entities)
+	for r in snap["records"]:
+		net_team[int(r["net_id"])] = int(r["team"])
 	if own_net == 0:
 		for r in snap["records"]:
 			if int(r["kind"]) == Unit.Kind.HERO and int(r["team"]) == team and int(r["data_id"]) == pick:
@@ -412,8 +425,20 @@ func _on_kill(b: PackedByteArray) -> void:
 	if k == null:
 		return
 	kills.append(k)
-	if int(k["killer"]) != 0:
+	var killer := int(k["killer"])
+	var victim := int(k["victim"])
+	var kt := int(net_team.get(killer, -1)) if killer != 0 else -1
+	var vt := int(net_team.get(victim, -1))
+	# Same rule as scripts/net/match_loader.gd: the killer's team scores; when the killer is
+	# uncredited (0 = tower/creep last hit) the victim's opposing team scores.
+	var score_team := kt
+	if score_team < 0 and vt >= 0:
+		score_team = 1 - vt
+	if score_team >= 0 and score_team < 2:
 		kills_credited += 1
+		kills_by_team[score_team] += 1
+	else:
+		kills_unscored += 1
 
 
 func _on_match_over(b: PackedByteArray) -> void:
@@ -426,9 +451,10 @@ func _on_match_over(b: PackedByteArray) -> void:
 	var elapsed := (Time.get_ticks_msec() - started_ms) / 1000.0
 	print("FAKE MATCH_OVER winner=%s reason=\"%s\"" %
 			[_team_name(int(info["winner"])), info["reason"]])
-	print("FAKE_RESULT slot=%d hero=%s connect_ms=%d snapshots=%d entities=%d max_entities=%d kills_seen=%d kills_credited=%d last_tick=%d elapsed=%.1fs winner=%d reason=\"%s\"" % [
+	print("FAKE_RESULT slot=%d hero=%s connect_ms=%d snapshots=%d entities=%d max_entities=%d kills_seen=%d kills_credited=%d kills_dawn=%d kills_dusk=%d kills_unscored=%d last_tick=%d elapsed=%.1fs winner=%d reason=\"%s\"" % [
 		slot, _hero_label(pick), connect_ms, snapshots, last_entities, max_entities,
-		kills.size(), kills_credited, last_server_tick, elapsed, int(info["winner"]), info["reason"]])
+		kills.size(), kills_credited, int(kills_by_team[0]), int(kills_by_team[1]), kills_unscored,
+		last_server_tick, elapsed, int(info["winner"]), info["reason"]])
 
 
 # ---------------- helpers ----------------
