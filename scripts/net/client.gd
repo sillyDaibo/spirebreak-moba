@@ -20,6 +20,7 @@ signal snapshot(bytes: PackedByteArray)
 signal cast_fx(data: Dictionary)
 signal shot_fx(data: Dictionary)
 signal impact_fx(data: Dictionary)
+signal inventory_updated(net_id: int, indices: Array)
 signal kill_event(killer: int, victim: int)
 signal rejected(code: int)
 signal logged(text: String)
@@ -406,6 +407,10 @@ func _on_peer_packet(_peer_id: int, packet: PackedByteArray) -> void:
 				if fx_debug:
 					_fx_impacts += 1
 				impact_fx.emit(imf)
+		NetProtocol.EVENT_INVENTORY:
+			var inv = NetProtocol.decode_inventory(packet.slice(off))
+			if inv != null:
+				inventory_updated.emit(int(inv["net_id"]), inv["indices"])
 		NetProtocol.EVENT_KILL:
 			var ke = NetProtocol.decode_kill(packet.slice(off))
 			if ke != null:

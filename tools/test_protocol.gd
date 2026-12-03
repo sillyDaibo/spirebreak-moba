@@ -177,6 +177,29 @@ func _test_events() -> void:
 	impact_trunc.resize(impact_trunc.size() - 1)
 	_check_eq(NetProtocol.decode_impact(impact_trunc), null, "IMPACT truncated")
 
+	var inv0 := NetProtocol.encode_inventory(0, [])
+	_check_eq(inv0.size(), NetProtocol.EVENT_HEADER_SIZE + 3, "INVENTORY empty size")
+	_check_eq(NetProtocol.event_type(inv0), NetProtocol.EVENT_INVENTORY, "INVENTORY event type")
+	_check_eq(NetProtocol.decode_inventory(inv0), {"net_id": 0, "indices": []}, "INVENTORY empty roundtrip")
+	var inv1 := NetProtocol.encode_inventory(65535, [0])
+	_check_eq(inv1.size(), NetProtocol.EVENT_HEADER_SIZE + 4, "INVENTORY 1 size")
+	_check_eq(NetProtocol.decode_inventory(inv1), {"net_id": 65535, "indices": [0]}, "INVENTORY 1 roundtrip")
+	var inv6 := NetProtocol.encode_inventory(42, [0, 7, 16, 255, 128, 1])
+	_check_eq(inv6.size(), NetProtocol.EVENT_HEADER_SIZE + 9, "INVENTORY 6 size")
+	_check_eq(NetProtocol.decode_inventory(inv6), {"net_id": 42, "indices": [0, 7, 16, 255, 128, 1]}, "INVENTORY 6 roundtrip")
+	var inv_bad := inv6.duplicate()
+	inv_bad[1] = 2
+	_check_eq(NetProtocol.decode_inventory(inv_bad), null, "INVENTORY bad version")
+	var inv_wrong := inv6.duplicate()
+	inv_wrong[0] = NetProtocol.EVENT_KILL
+	_check_eq(NetProtocol.decode_inventory(inv_wrong), null, "INVENTORY wrong type")
+	var inv_trunc := inv6.duplicate()
+	inv_trunc.resize(inv_trunc.size() - 1)
+	_check_eq(NetProtocol.decode_inventory(inv_trunc), null, "INVENTORY truncated")
+	var inv_count := inv6.duplicate()
+	inv_count[4] = 7
+	_check_eq(NetProtocol.decode_inventory(inv_count), null, "INVENTORY count past end")
+
 	var kill := NetProtocol.encode_kill(65535, 0)
 	_check_eq(NetProtocol.event_type(kill), NetProtocol.EVENT_KILL, "KILL event type")
 	_check_eq(NetProtocol.decode_kill(kill), {"killer": 65535, "victim": 0}, "KILL roundtrip")

@@ -16,6 +16,8 @@ var local_net_id := 0
 var local_team := 0
 var local_pick := -1
 var _pending_kills: Array = []
+## INVENTORY can arrive before the hero exists in a snapshot.
+var _pending_inventory := {}
 ## After MATCH_OVER: wait for the server's new LOBBY (it broadcasts one ~5s later). The
 ## fallback timer covers a server that never sends it.
 const POST_MATCH_FALLBACK := 6.5
@@ -33,6 +35,7 @@ func _ready() -> void:
 	client.cast_fx.connect(_on_cast_fx)
 	client.shot_fx.connect(_on_shot_fx)
 	client.impact_fx.connect(_on_impact_fx)
+	client.inventory_updated.connect(_on_inventory)
 	client.lobby_updated.connect(_on_lobby_updated)
 
 
@@ -55,6 +58,7 @@ func reset() -> void:
 	local_net_id = 0
 	local_pick = -1
 	_pending_kills.clear()
+	_pending_inventory.clear()
 
 
 func _on_match_started(data: Dictionary) -> void:
@@ -171,6 +175,7 @@ func _on_snapshot(bytes: PackedByteArray) -> void:
 		if local_net_id != 0:
 			print("net: local hero net_id=%d" % local_net_id)
 	arena.hydrate_snapshot(bytes)
+	_flush_inventory()
 	# Point the HUD/camera at our hero after the whole snapshot exists, so portraits and the
 	# team bar see every unit from the first frame.
 	if local_net_id != 0 and arena.player == null:
@@ -227,6 +232,43 @@ func _flush_kills() -> void:
 		elif keep.size() < 16:
 			keep.append(pair)
 	_pending_kills = keep
+
+
+## INVENTORY: replace the hero's item list with the server's catalog indices. Presentation
+## only; stats stay snapshot-driven, so no local recalc happens here.
+func _on_inventory(net_id: int, indices: Array) -> void:
+	if arena == null or not is_instance_valid(arena):
+		return
+	var u = arena.by_net_id.get(net_id)
+	if u is Hero:
+		_apply_inventory(u, indices)
+	else:
+		_pending_inventory[net_id] = indices.duplicate()
+
+
+func _flush_inventory() -> void:
+	if _pending_inventory.is_empty():
+		return
+	for id in _pending_inventory.keys():
+		var u = arena.by_net_id.get(id)
+		if u is Hero:
+			_apply_inventory(u, _pending_inventory[id])
+			_pending_inventory.erase(id)
+
+
+func _apply_inventory(h: Hero, indices: Array) -> void:
+	var cat := arena.config.item_catalog
+	if cat == null:
+		return
+	var catalog := cat.all_items()
+	var items: Array[ItemData] = []
+	for raw in indices:
+		var idx := int(raw)
+		if idx < 0 or idx >= catalog.size():
+			push_warning("net: inventory index %d out of range for hero %d" % [idx, h.net_id])
+			continue
+		items.append(catalog[idx])
+	h.items = items
 
 
 func _on_match_over(data: Dictionary) -> void:

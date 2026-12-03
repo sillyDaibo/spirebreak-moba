@@ -25,6 +25,7 @@ const EVENT_CAST_FX := 0x12
 const EVENT_KILL := 0x13
 const EVENT_SHOT := 0x14
 const EVENT_IMPACT := 0x15
+const EVENT_INVENTORY := 0x16
 const EVENT_HEADER_SIZE := 2
 
 ## CAST_FX.kind (section 6).
@@ -386,6 +387,32 @@ static func decode_impact(bytes: PackedByteArray) -> Variant:
 	}
 
 
+## INVENTORY: u16 net_id, u8 count, count x u8 (catalog index).
+static func encode_inventory(net_id: int, indices: Array) -> PackedByteArray:
+	var n := mini(indices.size(), 255)
+	var b := PackedByteArray()
+	b.resize(EVENT_HEADER_SIZE + 3 + n)
+	b.encode_u8(0, EVENT_INVENTORY)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u16(2, clampi(net_id, 0, 65535))
+	b.encode_u8(4, n)
+	for i in n:
+		b.encode_u8(5 + i, clampi(int(indices[i]), 0, 255))
+	return b
+
+
+## Returns {"net_id": int, "indices": Array[int]} or null.
+static func decode_inventory(bytes: PackedByteArray) -> Variant:
+	if not _event_header_ok(bytes, EVENT_INVENTORY) or bytes.size() < EVENT_HEADER_SIZE + 3:
+		return null
+	var n := bytes.decode_u8(4)
+	if bytes.size() < EVENT_HEADER_SIZE + 3 + n:
+		return null
+	var indices: Array = []
+	for i in n:
+		indices.append(bytes.decode_u8(5 + i))
+	return {"net_id": bytes.decode_u16(2), "indices": indices}
+
 
 ## KILL: u16 killer_net_id, u16 victim_net_id (0 = no credited killer).
 static func encode_kill(killer: int, victim: int) -> PackedByteArray:
@@ -410,7 +437,7 @@ static func event_type(bytes: PackedByteArray) -> int:
 	if bytes.size() < EVENT_HEADER_SIZE:
 		return -1
 	var t := bytes.decode_u8(0)
-	if t < EVENT_MATCH_START or t > EVENT_IMPACT:
+	if t < EVENT_MATCH_START or t > EVENT_INVENTORY:
 		return -1
 	return t
 
