@@ -21,3 +21,4 @@ android/KEYSTORE-INFO.txt
 *.apk
 *.aab
 *.idsig
+dist/
