@@ -183,12 +183,53 @@ net_id 顺序，并打印 warning。
 
 ## 7. 大厅（MVP 最简）
 
-- 新场景 `scenes/net_lobby.tscn` + `scripts/ui/net_lobby.gd`。
-- 输入 `host:port` → Connect。
-- 连接后显示 10 个槽位和英雄列表；点击选英雄 → Ready。
-- 条件满足（10 人齐 **或** 房主点开始 **或** 15 秒倒计时）→ 服务端开一局。
-- 空槽由服务端 `Lineup.build` 风格补 bot。
-- 不要求登录、不要求房间列表。
+### 7.1 流程
+
+1. 客户端连接 ENet → 发 `HELLO`。
+2. 服务端回 `WELCOME` + 广播 `LOBBY`。
+3. 客户端发 `PICK` / `READY`；服务端每次变化都广播 `LOBBY`。
+4. 房主（slot 0）发 `START`，或所有真人 `READY` 后自动开始。
+5. 服务端补 bot 到每队 5 人，发 `MATCH_START`，之后 20Hz 发快照。
+6. `MATCH_OVER` 后 5 秒回到大厅状态（广播新的 `LOBBY`）。
+
+### 7.2 槽位
+
+- slot `0..4` = dawn，slot `5..9` = dusk。
+- slot 0 是房主。
+- **同一队内英雄不可重复**（大厅层拒绝重复 PICK）。这样客户端可以用
+  `(team, data_id)` 唯一确定自己的英雄，不需要额外的分配消息。
+
+### 7.3 消息（reliable，帧格式 `u8 type, u8 ver=1, payload`）
+
+Client → Server：
+
+| type | 名称 | payload |
+|---|---|---|
+| 0x20 | HELLO | `u8 name_len, name utf8` |
+| 0x21 | PICK | `u8 roster_index`（255 = 随机） |
+| 0x22 | READY | `u8 ready` |
+| 0x23 | START | 无（仅房主） |
+
+Server → Client：
+
+| type | 名称 | payload |
+|---|---|---|
+| 0x30 | WELCOME | `u8 player_id, u8 slot, u8 is_host` |
+| 0x31 | LOBBY | `u8 count`，每项 `u8 slot, u8 team, u8 ready, u8 pick, u8 is_bot, u8 name_len, name` |
+| 0x32 | REJECT | `u8 code`（1 满员 / 2 版本不符 / 3 非房主 / 4 比赛进行中） |
+| 0x10 | MATCH_START | 见第 6 节（A 已实现） |
+| 0x11 | MATCH_OVER | 见第 6 节（A 已实现） |
+
+### 7.4 客户端需要自己推导的两件事
+
+- **比赛时间**：`snapshot.tick / 60.0`（服务端物理 60Hz，快照每 3 tick 发一次 = 20Hz）。
+- **比分**：累计收到的 `KILL` 事件，按 killer/victim 的 team 计分；服务端必须为每次英雄击杀
+  发 `KILL`。
+
+### 7.5 不做
+
+- 登录、房间列表、观战、断线重连。
+- 中途加入（MVP 只允许在大厅阶段加入）。
 
 ---
 
@@ -197,9 +238,12 @@ net_id 顺序，并打印 warning。
 | Workstream | 只改这些 |
 |---|---|
 | **A. net-core** | `scripts/net/net_mode.gd`, `scripts/net/protocol.gd`, `scripts/net/commands.gd`, `scripts/match.gd`, `scripts/units/hero.gd`, `scripts/units/unit.gd`, `tools/sim_match.gd`, `tools/test_protocol.gd` |
-| **B. server** | `scripts/net/server.gd`, `scripts/net/room.gd`, `tools/serve.gd`, `tools/serve_room.gd` |
-| **C. client** | `scripts/net/client.gd`, `scripts/net/lobby_ui.gd`, `scenes/net_lobby.tscn`, `scripts/ui/net_lobby.gd` |
+| **B. server** | `scripts/net/server.gd`, `scripts/net/room.gd`, `tools/serve.gd`, `tools/fake_client.gd` |
+| **C. client** | `scripts/net/client.gd`, `scripts/net/match_loader.gd`, `scripts/ui/net_lobby.gd`, `scenes/net_lobby.tscn`, 以及对 `scripts/ui/title.gd` / `scenes/title.tscn` / `scripts/ui/hud_canvas.gd` / `scripts/units/hero.gd` 的**最小侵入式补丁**（必须用 `# net:` 注释标出） |
 | **D. infra** | `tools/export_server.sh`, `tools/deploy.sh`, `tools/load_test.gd`, `deploy/spirebreak-server.service`, `docs/DEPLOY.md` |
+
+**B 必须额外提供 `tools/fake_client.gd`**：headless 的参考客户端，能完成 连接→HELLO→PICK→READY→
+START→收快照→发命令→跑到 MATCH_OVER 的完整流程。它既是协议联调工具，也是 D 的压测基础。
 
 **A 必须留下清楚的 seam**（空实现即可）：
 - `Arena.mode`
