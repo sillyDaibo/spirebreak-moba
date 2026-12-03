@@ -1,0 +1,33 @@
+[Unit]
+Description=Spirebreak dedicated game server (Godot headless)
+Documentation=file:///opt/spirebreak/docs/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+# Workstream B owns tools/serve.gd. Until it lands, systemd skips the unit instead
+# of entering a Restart=always crash loop.
+ConditionPathExists=/opt/spirebreak/tools/serve.gd
+# Keep restarting forever once the entrypoint exists; a broken serve.gd is visible in journald.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/spirebreak
+Environment=GODOT_SILENCE_ROOT_WARNING=1
+Environment=HOME=/opt/spirebreak
+Environment=XDG_DATA_HOME=/opt/spirebreak/.local/share
+Environment=XDG_CONFIG_HOME=/opt/spirebreak/.config
+ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -- --server --port=27015
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=spirebreak-server
+NoNewPrivileges=yes
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target
