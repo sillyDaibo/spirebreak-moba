@@ -1,0 +1,12 @@
+RESULT seed=1 winner=DAWN reason="Dusk Heartspire destroyed" time=578s (9:38) kills=16-10 buildings_destroyed=3-2 waves=23 max_creeps=17 old_creep_samples=0 stuck={  }
+RESULT seed=2 winner=DUSK reason="Dawn Heartspire destroyed" time=505s (8:24) kills=9-17 buildings_destroyed=1-3 waves=21 max_creeps=17 old_creep_samples=0 stuck={  }
+RESULT seed=3 winner=DAWN reason="Dusk Heartspire destroyed" time=554s (9:14) kills=15-9 buildings_destroyed=3-1 waves=23 max_creeps=19 old_creep_samples=0 stuck={  }
+RESULT seed=4 winner=DUSK reason="Dawn Heartspire destroyed" time=367s (6:06) kills=3-8 buildings_destroyed=0-3 waves=15 max_creeps=18 old_creep_samples=0 stuck={  }
+RESULT seed=5 winner=DAWN reason="Dusk Heartspire destroyed" time=696s (11:35) kills=16-10 buildings_destroyed=3-2 waves=28 max_creeps=19 old_creep_samples=0 stuck={  }
+RESULT seed=6 winner=DUSK reason="Dawn Heartspire destroyed" time=472s (7:52) kills=6-9 buildings_destroyed=0-3 waves=19 max_creeps=16 old_creep_samples=0 stuck={  }
+RESULT seed=7 winner=DAWN reason="Dusk Heartspire destroyed" time=430s (7:09) kills=13-4 buildings_destroyed=3-1 waves=18 max_creeps=17 old_creep_samples=0 stuck={  }
+RESULT seed=8 winner=DUSK reason="Dawn Heartspire destroyed" time=517s (8:36) kills=10-18 buildings_destroyed=1-3 waves=21 max_creeps=17 old_creep_samples=0 stuck={  }
+RESULT seed=9 winner=DUSK reason="Dawn Heartspire destroyed" time=428s (7:07) kills=4-10 buildings_destroyed=0-3 waves=17 max_creeps=18 old_creep_samples=0 stuck={  }
+RESULT seed=10 winner=DUSK reason="Time! Healthier buildings" time=900s (15:00) kills=15-13 buildings_destroyed=2-2 waves=36 max_creeps=18 old_creep_samples=0 stuck={  }
+RESULT seed=11 winner=DAWN reason="Dusk Heartspire destroyed" time=619s (10:19) kills=19-9 buildings_destroyed=3-1 waves=25 max_creeps=19 old_creep_samples=0 stuck={  }
+RESULT seed=12 winner=DAWN reason="Dusk Heartspire destroyed" time=383s (6:23) kills=9-5 buildings_destroyed=3-0 waves=16 max_creeps=17 old_creep_samples=0 stuck={  }
