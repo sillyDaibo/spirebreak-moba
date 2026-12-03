@@ -23,6 +23,8 @@ var triggered := false
 var wall_points: PackedVector2Array = PackedVector2Array()
 var wall_r := 36.0
 var done := false
+## CLIENT replay: advance timers/visual state only, never damage/heal/slow/root.
+var fx_only := false
 
 
 func src() -> Unit:
@@ -43,6 +45,9 @@ func step(dt: float) -> void:
 		else:
 			finish()
 			return
+	if fx_only:
+		_step_visual()
+		return
 	match kind:
 		"chorus":
 			tick_t -= dt
@@ -90,6 +95,19 @@ func step(dt: float) -> void:
 func finish() -> void:
 	done = true
 	arena.remove_fx(self)
+
+
+## CLIENT: keep the draw state (delay/triggered) and lifetime in sync, nothing else.
+func _step_visual() -> void:
+	match kind:
+		"snare", "bloom":
+			if not triggered and t >= delay:
+				triggered = true
+			if t >= delay + 0.35:
+				finish()
+		_:
+			if t >= duration:
+				finish()
 
 
 func _process(_d: float) -> void:

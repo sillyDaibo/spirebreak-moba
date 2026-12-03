@@ -18,6 +18,8 @@ var hits := {}
 var style := "creep"
 var on_hit: Callable
 var done := false
+## CLIENT replay: move only, never deal damage.
+var fx_only := false
 var trail: Array[Vector2] = []
 
 
@@ -27,6 +29,9 @@ func src() -> Unit:
 
 func step(dt: float) -> void:
 	if done:
+		return
+	if fx_only:
+		_step_visual(dt)
 		return
 	if homing:
 		if target == null or not is_instance_valid(target) or not target.alive:
@@ -70,6 +75,34 @@ func _hit(u: Unit) -> void:
 		on_hit.call(u, self)
 	else:
 		u.take_damage(damage, src(), false, true)
+
+
+## CLIENT: same motion/lifetime, no collision or damage.
+func _step_visual(dt: float) -> void:
+	if homing:
+		if target == null or not is_instance_valid(target) or not target.alive:
+			finish()
+			return
+		var to := target.position - position
+		var l := to.length()
+		var mv := speed * dt
+		dir = to / maxf(l, 0.001)
+		if l <= mv + target.radius * 0.5:
+			position = target.position
+			finish()
+			return
+		position += dir * mv
+	else:
+		var mv2 := speed * dt
+		position += dir * mv2
+		traveled += mv2
+		if traveled >= max_dist:
+			finish()
+			return
+	if not arena.headless:
+		trail.push_front(position)
+		if trail.size() > 6:
+			trail.pop_back()
 
 
 func finish() -> void:

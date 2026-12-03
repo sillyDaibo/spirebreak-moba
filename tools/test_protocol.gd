@@ -131,15 +131,51 @@ func _test_events() -> void:
 	mo_trunc.resize(mo_trunc.size() - 1)
 	_check_eq(NetProtocol.decode_match_over(mo_trunc), null, "MATCH_OVER truncated")
 
-	var cf := NetProtocol.encode_cast_fx(65535, 3, -32768, 32767)
+	var cf := NetProtocol.encode_cast_fx(65535, 3, NetProtocol.CAST_KIND_AREA, -32768, 32767, -1000, 1000, 65535, 65535, 0)
+	_check_eq(cf.size(), NetProtocol.EVENT_HEADER_SIZE + 18, "CAST_FX size")
 	_check_eq(NetProtocol.event_type(cf), NetProtocol.EVENT_CAST_FX, "CAST_FX event type")
-	_check_eq(NetProtocol.decode_cast_fx(cf), {"net_id": 65535, "slot": 3, "x": -32768, "y": 32767}, "CAST_FX roundtrip")
+	_check_eq(NetProtocol.decode_cast_fx(cf), {
+		"net_id": 65535, "slot": 3, "kind": NetProtocol.CAST_KIND_AREA,
+		"x": -32768, "y": 32767, "dx": -1000, "dy": 1000,
+		"radius": 65535, "duration_ms": 65535, "delay_ms": 0,
+	}, "CAST_FX roundtrip")
+	var cf_zero := NetProtocol.encode_cast_fx(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	_check_eq(NetProtocol.decode_cast_fx(cf_zero), {
+		"net_id": 0, "slot": 0, "kind": 0, "x": 0, "y": 0, "dx": 0, "dy": 0,
+		"radius": 0, "duration_ms": 0, "delay_ms": 0,
+	}, "CAST_FX zero")
 	var cf_bad := cf.duplicate()
 	cf_bad[1] = 2
 	_check_eq(NetProtocol.decode_cast_fx(cf_bad), null, "CAST_FX bad version")
 	var cf_trunc := cf.duplicate()
 	cf_trunc.resize(cf_trunc.size() - 1)
 	_check_eq(NetProtocol.decode_cast_fx(cf_trunc), null, "CAST_FX truncated")
+
+	var shot := NetProtocol.encode_shot(65535, 0, NetProtocol.SHOT_STYLE_SIEGE, -32768, 32767)
+	_check_eq(shot.size(), NetProtocol.EVENT_HEADER_SIZE + 9, "SHOT size")
+	_check_eq(NetProtocol.event_type(shot), NetProtocol.EVENT_SHOT, "SHOT event type")
+	_check_eq(NetProtocol.decode_shot(shot), {"src": 65535, "target": 0, "style": NetProtocol.SHOT_STYLE_SIEGE, "dx": -32768, "dy": 32767}, "SHOT roundtrip")
+	var shot_homing := NetProtocol.encode_shot(1, 2, NetProtocol.SHOT_STYLE_ARROW, 0, 1000)
+	_check_eq(NetProtocol.decode_shot(shot_homing), {"src": 1, "target": 2, "style": NetProtocol.SHOT_STYLE_ARROW, "dx": 0, "dy": 1000}, "SHOT homing roundtrip")
+	var shot_bad := shot.duplicate()
+	shot_bad[1] = 0
+	_check_eq(NetProtocol.decode_shot(shot_bad), null, "SHOT bad version")
+	var shot_trunc := shot.duplicate()
+	shot_trunc.resize(shot_trunc.size() - 1)
+	_check_eq(NetProtocol.decode_shot(shot_trunc), null, "SHOT truncated")
+
+	var impact := NetProtocol.encode_impact(65535, -32768, 32767, NetProtocol.IMPACT_DEATH, 65535)
+	_check_eq(impact.size(), NetProtocol.EVENT_HEADER_SIZE + 9, "IMPACT size")
+	_check_eq(NetProtocol.event_type(impact), NetProtocol.EVENT_IMPACT, "IMPACT event type")
+	_check_eq(NetProtocol.decode_impact(impact), {"src": 65535, "x": -32768, "y": 32767, "kind": NetProtocol.IMPACT_DEATH, "radius": 65535}, "IMPACT roundtrip")
+	var impact_zero := NetProtocol.encode_impact(0, 0, 0, 0, 0)
+	_check_eq(NetProtocol.decode_impact(impact_zero), {"src": 0, "x": 0, "y": 0, "kind": 0, "radius": 0}, "IMPACT zero")
+	var impact_bad := impact.duplicate()
+	impact_bad[0] = NetProtocol.EVENT_SHOT
+	_check_eq(NetProtocol.decode_impact(impact_bad), null, "IMPACT wrong type")
+	var impact_trunc := impact.duplicate()
+	impact_trunc.resize(impact_trunc.size() - 1)
+	_check_eq(NetProtocol.decode_impact(impact_trunc), null, "IMPACT truncated")
 
 	var kill := NetProtocol.encode_kill(65535, 0)
 	_check_eq(NetProtocol.event_type(kill), NetProtocol.EVENT_KILL, "KILL event type")
@@ -151,7 +187,9 @@ func _test_events() -> void:
 	kill_trunc.resize(kill_trunc.size() - 1)
 	_check_eq(NetProtocol.decode_kill(kill_trunc), null, "KILL truncated")
 
-	_check_eq(NetProtocol.decode_kill(NetProtocol.encode_cast_fx(1, 0, 0, 0)), null, "event type mismatch")
+	_check_eq(NetProtocol.decode_kill(NetProtocol.encode_cast_fx(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)), null, "event type mismatch")
+	_check_eq(NetProtocol.decode_shot(NetProtocol.encode_impact(1, 0, 0, 0, 0)), null, "SHOT rejects IMPACT")
+	_check_eq(NetProtocol.decode_impact(NetProtocol.encode_shot(1, 0, 0, 0, 0)), null, "IMPACT rejects SHOT")
 	_check_eq(NetProtocol.event_type(_bytes([0x99, 1])), -1, "unknown event type")
 
 

@@ -5,6 +5,8 @@ extends Node2D
 
 signal match_over(winner: int)
 signal feed(text: String, team: int)
+## SERVER only: presentation events replicated to clients (NetProtocol.EVENT_*).
+signal net_fx(event_type: int, data: Dictionary)
 
 @export var config: MatchConfig
 ## 3D camera: pitch in degrees (90 = straight down), distance in metres, vertical field of view.
@@ -576,6 +578,119 @@ func _free_pending(delta: float) -> void:
 	_pending_free = keep
 
 
+## CLIENT: Unit.step() is never run, so the hit flash has to decay on its own.
+func _decay_hit_flash(delta: float) -> void:
+	for u in units:
+		if u.hit_flash > 0.0:
+			u.hit_flash = maxf(0.0, u.hit_flash - delta)
+
+
+# ---------------- CLIENT: presentation-only FX replay ----------------
+
+## Advances fx_nodes without running any simulation. Projectile/AreaFx are in fx_only mode,
+## so this can never deal damage, heal, or grant gold / XP.
+func net_step_fx(delta: float) -> void:
+	if mode != NetMode.Mode.CLIENT:
+		return
+	for f in fx_nodes.duplicate():
+		if not is_instance_valid(f):
+			fx_nodes.erase(f)
+			continue
+		f.step(delta)
+
+
+## SHOT (0x14) -> a Projectile that only mirrors the server's shot.
+func net_spawn_shot(src_id: int, target_id: int, style: int, dx: int, dy: int) -> Projectile:
+	var u = by_net_id.get(src_id)
+	if not (u is Unit) or not is_instance_valid(u):
+		return null
+	var src: Unit = u
+	var target: Unit = null
+	var cand = by_net_id.get(target_id)
+	if cand is Unit and is_instance_valid(cand) and cand.alive:
+		target = cand
+	var p := Projectile.new()
+	p.arena = self
+	p.source = src
+	p.team = src.team
+	p.homing = target != null
+	p.target = target
+	p.style = _shot_style_name(style)
+	p.speed = _shot_speed(p.style)
+	p.fx_only = true
+	if target != null:
+		var d := target.position - src.position
+		p.dir = d.normalized() if d.length_squared() > 0.0001 else Vector2.RIGHT
+		p.max_dist = 1400.0
+	else:
+		p.dir = NetCommands.dir_vector(dx, dy)
+		if p.dir == Vector2.ZERO:
+			p.dir = Vector2.RIGHT
+		p.max_dist = 900.0
+	p.position = src.position
+	_add_fx(p, air_root)
+	return p
+
+
+## CAST_FX (0x12) kind 0 -> a lingering AreaFx. Delay > 0 gets the telegraph look.
+func net_spawn_area(src_id: int, x: int, y: int, radius: int, duration_ms: int, delay_ms: int) -> AreaFx:
+	var f := AreaFx.new()
+	var u = by_net_id.get(src_id)
+	f.arena = self
+	f.source = u if (u is Unit and is_instance_valid(u)) else null
+	f.team = f.source.team if f.source != null else 0
+	f.kind = "snare" if delay_ms > 0 else "volley"
+	f.position = NetCommands.dequantize_pos(x, y)
+	f.radius = maxf(float(radius) * NetCommands.POS_SCALE, 20.0)
+	f.duration = maxf(float(duration_ms) / 1000.0, 0.05)
+	f.delay = float(delay_ms) / 1000.0
+	f.fx_only = true
+	_add_fx(f, ground_root)
+	return f
+
+
+static func _shot_style_name(style: int) -> String:
+	match style:
+		NetProtocol.SHOT_STYLE_ARROW:
+			return "arrow"
+		NetProtocol.SHOT_STYLE_TOWER:
+			return "tower"
+		NetProtocol.SHOT_STYLE_SIEGE:
+			return "siege"
+		NetProtocol.SHOT_STYLE_ORB:
+			return "orb"
+		_:
+			return "bolt"
+
+
+static func _shot_style_id(style: String) -> int:
+	match style:
+		"arrow":
+			return NetProtocol.SHOT_STYLE_ARROW
+		"tower":
+			return NetProtocol.SHOT_STYLE_TOWER
+		"siege":
+			return NetProtocol.SHOT_STYLE_SIEGE
+		"orb", "wisp", "petal", "note", "fountain":
+			return NetProtocol.SHOT_STYLE_ORB
+		_:
+			return NetProtocol.SHOT_STYLE_BOLT
+
+
+static func _shot_speed(style: String) -> float:
+	match style:
+		"tower":
+			return 950.0
+		"siege":
+			return 760.0
+		"arrow":
+			return 1350.0
+		"orb":
+			return 1200.0
+		_:
+			return 1500.0
+
+
 ## CLIENT: interpolate positions between the two snapshots around `now - 100ms`.
 func _interpolate_units() -> void:
 	if _snapshots.is_empty():
@@ -650,6 +765,7 @@ func _process(delta: float) -> void:
 	if mode == NetMode.Mode.CLIENT:
 		_free_pending(delta)
 		_interpolate_units()
+		_decay_hit_flash(delta)
 	if player == null:
 		if mode == NetMode.Mode.CLIENT:
 			cam_focus = map.map_size * 0.5
@@ -1061,6 +1177,13 @@ func _share_xp(u: Unit, amount: float, enemy_of: int) -> void:
 
 func on_unit_died(u: Unit, killer: Unit) -> void:
 	var kh := _credit(u, killer)
+	if mode == NetMode.Mode.SERVER:
+		var r := 40.0
+		if u is Structure:
+			r = 220.0
+		elif u is Hero:
+			r = 90.0
+		_emit_impact(u.net_id, u.position, NetProtocol.IMPACT_DEATH, r)
 	if view != null:
 		view.unit_died(u)
 	match u.kind:
@@ -1257,6 +1380,70 @@ func _add_fx(n: Node2D, parent: Node2D) -> void:
 	if headless:
 		n.set_process(false)
 	parent.add_child(n)
+	if mode == NetMode.Mode.SERVER:
+		if n is Projectile:
+			_emit_shot(n as Projectile)
+		elif n is AreaFx:
+			_emit_cast_fx(n as AreaFx)
+
+
+## SERVER: Projectile -> SHOT (0x14). The client rebuilds it as a presentation-only node.
+func _emit_shot(p: Projectile) -> void:
+	var src_id := 0
+	if p.source != null and is_instance_valid(p.source):
+		src_id = p.source.net_id
+	var target_id := 0
+	var d := p.dir
+	if p.target != null and is_instance_valid(p.target):
+		target_id = p.target.net_id
+		var to := p.target.position - p.position
+		if to.length_squared() > 0.0001:
+			d = to
+	var q := NetCommands.quantize_dir(d)
+	net_fx.emit(NetProtocol.EVENT_SHOT, {
+		"src": src_id,
+		"target": target_id,
+		"style": _shot_style_id(p.style),
+		"dx": q.x,
+		"dy": q.y,
+	})
+
+
+## SERVER: lingering AreaFx -> CAST_FX (0x12). Only the generic shape travels; the client
+## replays it with a presentation-only node.
+func _emit_cast_fx(f: AreaFx) -> void:
+	var src_id := 0
+	if f.source != null and is_instance_valid(f.source):
+		src_id = f.source.net_id
+	var q := NetCommands.quantize_pos(f.position)
+	var kind := NetProtocol.CAST_KIND_AREA
+	if f.kind == "wall":
+		kind = NetProtocol.CAST_KIND_OTHER
+	net_fx.emit(NetProtocol.EVENT_CAST_FX, {
+		"net_id": src_id,
+		"slot": 0,
+		"kind": kind,
+		"x": q.x,
+		"y": q.y,
+		"dx": 0,
+		"dy": 0,
+		"radius": maxi(0, roundi(f.radius / NetCommands.POS_SCALE)),
+		"duration_ms": maxi(0, roundi(f.duration * 1000.0)),
+		"delay_ms": maxi(0, roundi(f.delay * 1000.0)),
+	})
+
+
+## SERVER: one-shot effect -> IMPACT (0x15). `radius_px` is a world-pixel radius.
+func _emit_impact(src_id: int, pos: Vector2, kind: int, radius_px: float) -> void:
+	var q := NetCommands.quantize_pos(pos)
+	net_fx.emit(NetProtocol.EVENT_IMPACT, {
+		"src": src_id,
+		"x": q.x,
+		"y": q.y,
+		"kind": kind,
+		"radius": maxi(0, roundi(radius_px / NetCommands.POS_SCALE)),
+	})
+
 
 
 func remove_fx(n: Node) -> void:
@@ -1271,16 +1458,23 @@ func fx_text(pos: Vector2, s: String, col: Color, size := 18) -> void:
 
 
 func fx_ring(pos: Vector2, r0: float, r1: float, col: Color, life := 0.35, width := 4.0) -> void:
+	if mode == NetMode.Mode.SERVER:
+		var kind := NetProtocol.IMPACT_BOOM if r1 >= 100.0 else NetProtocol.IMPACT_HIT
+		_emit_impact(0, pos, kind, r1)
 	if view != null:
 		view.ring_fx(pos, r0, r1, col, life, clampf(width * 0.018, 0.05, 0.2))
 
 
 func fx_slash(pos: Vector2, dir: Vector2, r: float, col: Color) -> void:
+	if mode == NetMode.Mode.SERVER:
+		_emit_impact(0, pos, NetProtocol.IMPACT_HIT, r)
 	if view != null:
 		view.slash_fx(pos, dir, r, col)
 
 
 func fx_beam(a: Vector2, b: Vector2, col: Color, width := 6.0) -> void:
+	if mode == NetMode.Mode.SERVER:
+		_emit_impact(0, (a + b) * 0.5, NetProtocol.IMPACT_HIT, width * 2.0)
 	if view != null:
 		view.beam_fx(a, b, col, width)
 

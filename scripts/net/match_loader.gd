@@ -31,6 +31,8 @@ func _ready() -> void:
 	client.match_over.connect(_on_match_over)
 	client.kill_event.connect(_on_kill)
 	client.cast_fx.connect(_on_cast_fx)
+	client.shot_fx.connect(_on_shot_fx)
+	client.impact_fx.connect(_on_impact_fx)
 	client.lobby_updated.connect(_on_lobby_updated)
 
 
@@ -39,6 +41,8 @@ func _process(delta: float) -> void:
 		_post_timer -= delta
 		if _post_timer <= 0.0:
 			_go_lobby(true)
+	if arena != null and is_instance_valid(arena):
+		arena.net_step_fx(delta)
 
 
 ## Drops the current match (explicit disconnect). The scene tree owns the actual navigation.
@@ -236,9 +240,90 @@ func _on_match_over(data: Dictionary) -> void:
 	print("net: MATCH_OVER winner=%d reason=%s" % [arena.winner, arena.end_reason])
 
 
-## CAST_FX currently only needs a little world feedback; the server already resolved the hit.
+## CAST_FX: the server already resolved the hit, so the client only plays the shape.
 func _on_cast_fx(data: Dictionary) -> void:
-	if arena == null:
+	if arena == null or not is_instance_valid(arena):
 		return
 	var pos := NetCommands.dequantize_pos(int(data.get("x", 0)), int(data.get("y", 0)))
-	arena.fx_ring(pos, 8.0, 46.0, Color(0.6, 0.8, 1.0, 0.7), 0.25, 3.0)
+	var kind := int(data.get("kind", NetProtocol.CAST_KIND_AREA))
+	var radius := float(int(data.get("radius", 0))) * NetCommands.POS_SCALE
+	var dur := float(int(data.get("duration_ms", 0))) / 1000.0
+	var delay := float(int(data.get("delay_ms", 0))) / 1000.0
+	var dir := NetCommands.dir_vector(int(data.get("dx", 0)), int(data.get("dy", 0)))
+	if dir == Vector2.ZERO:
+		dir = Vector2.RIGHT
+	match kind:
+		NetProtocol.CAST_KIND_AREA:
+			arena.net_spawn_area(int(data.get("net_id", 0)), int(data.get("x", 0)), int(data.get("y", 0)),
+					int(data.get("radius", 0)), int(data.get("duration_ms", 0)), int(data.get("delay_ms", 0)))
+		NetProtocol.CAST_KIND_LINE:
+			arena.fx_beam(pos, pos + dir * maxf(radius, 200.0), Color(0.7, 0.85, 1.0, 0.8), 5.0)
+		NetProtocol.CAST_KIND_RING:
+			arena.fx_ring(pos, 8.0, maxf(radius, 30.0), Color(0.6, 0.8, 1.0, 0.7), maxf(dur, 0.25), 3.0)
+		NetProtocol.CAST_KIND_BEAM:
+			arena.fx_beam(pos, pos + dir * maxf(radius, 200.0), Color(1.0, 0.85, 0.5, 0.9), 6.0)
+		NetProtocol.CAST_KIND_SLASH:
+			arena.fx_slash(pos, dir, maxf(radius, 30.0), Color(1.0, 0.8, 0.6, 0.9))
+		_:
+			arena.fx_ring(pos, 8.0, 46.0, Color(0.6, 0.8, 1.0, 0.7), 0.25, 3.0)
+
+
+## SHOT: rebuild the server projectile as a presentation-only node.
+func _on_shot_fx(data: Dictionary) -> void:
+	if arena == null or not is_instance_valid(arena):
+		return
+	arena.net_spawn_shot(int(data.get("src", 0)), int(data.get("target", 0)),
+			int(data.get("style", 0)), int(data.get("dx", 0)), int(data.get("dy", 0)))
+
+
+## IMPACT: hit flash / burst / death / heal. Purely visual.
+func _on_impact_fx(data: Dictionary) -> void:
+	if arena == null or not is_instance_valid(arena):
+		return
+	var pos := NetCommands.dequantize_pos(int(data.get("x", 0)), int(data.get("y", 0)))
+	var radius := float(int(data.get("radius", 0))) * NetCommands.POS_SCALE
+	var u = arena.by_net_id.get(int(data.get("src", 0)))
+	var unit: Unit = u if (u is Unit and is_instance_valid(u)) else null
+	var col := Art.team_color(unit.team) if unit != null else Color(1.0, 0.85, 0.5)
+	match int(data.get("kind", NetProtocol.IMPACT_HIT)):
+		NetProtocol.IMPACT_HIT:
+			if unit == null:
+				unit = _unit_near(pos, radius)
+			if unit != null:
+				unit.hit_flash = 0.12
+			if arena.view != null:
+				arena.view.burst(MeshKit.v3(pos, 0.4), col.lightened(0.35), 8, 0.3)
+		NetProtocol.IMPACT_BOOM:
+			arena.fx_ring(pos, 10.0, maxf(radius, 40.0), Color(1.0, 0.8, 0.4), 0.35, 6.0)
+			if arena.view != null:
+				arena.view.burst(MeshKit.v3(pos, 0.3), col.lightened(0.3), 16, maxf(radius * MeshKit.S * 0.6, 0.3))
+		NetProtocol.IMPACT_DEATH:
+			if unit != null and arena.view != null:
+				arena.view.unit_died(unit)
+			elif arena.view != null:
+				arena.view.burst(MeshKit.v3(pos, 0.4), col.lightened(0.3), 16, 0.3)
+			# Creeps/neutrals are gone for good; heroes and structures stay in the snapshot
+			# (dead flags) so the HUD can show the respawn / destroyed state.
+			if unit != null and (unit.kind == Unit.Kind.CREEP or unit.kind == Unit.Kind.NEUTRAL):
+				arena._remove_net_unit(unit.net_id)
+		NetProtocol.IMPACT_HEAL:
+			arena.fx_ring(pos, 10.0, maxf(radius, 50.0), Color(0.5, 1.0, 0.6), 0.45, 5.0)
+		_:
+			if arena.view != null:
+				arena.view.burst(MeshKit.v3(pos, 0.4), col, 8, 0.3)
+
+
+## One-shot IMPACT events carry no victim id (fx_ring / fx_slash only know a position), so
+## resolve the closest living unit for the hit flash.
+func _unit_near(pos: Vector2, radius: float) -> Unit:
+	var best: Unit = null
+	var bd := maxf(radius, 60.0)
+	for id in arena.by_net_id:
+		var cand = arena.by_net_id[id]
+		if not (cand is Unit) or not is_instance_valid(cand) or not cand.alive:
+			continue
+		var d: float = cand.position.distance_to(pos) - cand.radius
+		if d <= bd and (best == null or d < bd):
+			bd = d
+			best = cand
+	return best
