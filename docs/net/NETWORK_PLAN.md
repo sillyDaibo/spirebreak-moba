@@ -191,6 +191,7 @@ net_id 顺序，并打印 warning。
 4. 房主（slot 0）发 `START`，或所有真人 `READY` 后自动开始。
 5. 服务端补 bot 到每队 5 人，发 `MATCH_START`，之后 20Hz 发快照。
 6. `MATCH_OVER` 后 5 秒回到大厅状态（广播新的 `LOBBY`）。
+   **这 5 秒的结算窗口内允许新连接直接进入下一局大厅，不要 REJECT。**
 
 ### 7.2 槽位
 
