@@ -603,6 +603,22 @@ func note_attack_intent() -> void:
 	_last_attack_sent = 0
 
 
+## Current movement direction from keyboard / touch joystick / click-to-move. Shared by the
+## uplink and the client-side prediction so both integrate exactly the same input.
+func local_move_dir() -> Vector2:
+	var dir := Input.get_vector("move_left", "move_right", "move_up", "move_down")
+	if dir.length_squared() < 0.01 and arena != null:
+		dir = arena.joy_vector
+	if dir.length_squared() < 0.01 and _move_target != Vector2.INF and arena != null \
+			and arena.player != null:
+		var to := _move_target - arena.player.position
+		if to.length() > 80.0:
+			dir = to.normalized()
+		else:
+			_move_target = Vector2.INF
+	return dir
+
+
 # ---------------- per-frame input uplink ----------------
 
 func _send_input() -> void:
@@ -623,15 +639,7 @@ func _send_input() -> void:
 		_was_moving = false
 		return
 
-	var dir := Input.get_vector("move_left", "move_right", "move_up", "move_down")
-	if dir.length_squared() < 0.01:
-		dir = arena.joy_vector
-	if dir.length_squared() < 0.01 and _move_target != Vector2.INF:
-		var to := _move_target - p.position
-		if to.length() > 80.0:
-			dir = to.normalized()
-		else:
-			_move_target = Vector2.INF
+	var dir := local_move_dir()
 	if dir.length_squared() > 0.0001:
 		send_move(dir)
 		_was_moving = true

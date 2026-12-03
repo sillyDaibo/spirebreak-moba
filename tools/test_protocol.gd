@@ -84,22 +84,22 @@ func _test_snapshot() -> void:
 			"net_id": 65535, "kind": 0, "team": 1, "x": -32768, "y": 32767,
 			"hp": 0, "max_hp": 65535, "mana_pct": 255, "level": 12, "flags": 15,
 			"facing": -128, "gold": 65535, "cds": [0, 255, 12, 7],
-			"data_id": 255, "max_mana": 65535,
+			"data_id": 255, "max_mana": 65535, "move_speed": 65535,
 		},
 		{
 			"net_id": 1, "kind": 1, "team": 0, "x": 0, "y": -1,
 			"hp": 1, "max_hp": 1, "mana_pct": 0, "level": 1, "flags": 1,
 			"facing": 127, "gold": 0, "cds": [255, 0, 0, 0],
-			"data_id": 0, "max_mana": 0,
+			"data_id": 0, "max_mana": 0, "move_speed": 0,
 		},
 		{
 			"net_id": 2, "kind": 2, "team": 1, "x": 1275, "y": -1275,
 			"hp": 500, "max_hp": 1000, "mana_pct": 0, "level": 255, "flags": 5,
 			"facing": 0, "gold": 0, "cds": [1, 2, 3, 4],
-			"data_id": 2, "max_mana": 0,
+			"data_id": 2, "max_mana": 0, "move_speed": 76,
 		},
 	]
-	_check_eq(NetProtocol.SNAPSHOT_RECORD_SIZE, 25, "record size")
+	_check_eq(NetProtocol.SNAPSHOT_RECORD_SIZE, 27, "record size")
 	var bytes := NetProtocol.encode_snapshot(4294967295, records)
 	_check_eq(bytes.size(), NetProtocol.SNAPSHOT_HEADER_SIZE + 3 * NetProtocol.SNAPSHOT_RECORD_SIZE, "snapshot size")
 	var back := NetProtocol.decode_snapshot(bytes)

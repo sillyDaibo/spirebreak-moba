@@ -42,6 +42,11 @@ var port := 27015
 var server_name := "Spirebreak"
 ## Debug fast-forward passed to the Arena (1 = real time).
 var sim_substeps := 1
+## Test-only artificial link latency in ms (default 0). Incoming peer packets and outgoing
+## sends are both held this long, which makes the server look like a real remote host.
+var latency_ms := 0
+var _in_delay: Array = []
+var _out_delay: Array = []
 
 var state := State.LOBBY
 ## One entry per slot: peer (0 = empty/bot), name, pick (-1/255 = auto), ready.
@@ -104,6 +109,8 @@ func _setup_transport() -> void:
 func _process(delta: float) -> void:
 	if api != null:
 		api.poll()
+	if latency_ms > 0:
+		_flush_delayed()
 	if not _kick_at.is_empty():
 		var now := Time.get_ticks_msec()
 		for id in _kick_at.keys():
@@ -117,6 +124,8 @@ func _process(delta: float) -> void:
 
 
 func shutdown() -> void:
+	_in_delay.clear()
+	_out_delay.clear()
 	if room != null:
 		room.queue_free()
 		room = null
@@ -216,7 +225,31 @@ func _human_count() -> int:
 func _on_peer_packet(id: int, packet: PackedByteArray) -> void:
 	if packet.is_empty() or not peers.has(id):
 		return
+	if latency_ms > 0:
+		_in_delay.append({"at": Time.get_ticks_msec() + latency_ms, "id": id, "packet": packet})
+		return
 	_dispatch(id, packet)
+
+
+## Test-only: release the inbound and outbound packets whose artificial delay elapsed.
+func _flush_delayed() -> void:
+	var now := Time.get_ticks_msec()
+	if not _in_delay.is_empty():
+		var keep: Array = []
+		for e in _in_delay:
+			if now >= int(e["at"]):
+				_dispatch(int(e["id"]), e["packet"])
+			else:
+				keep.append(e)
+		_in_delay = keep
+	if not _out_delay.is_empty():
+		var keep_out: Array = []
+		for e in _out_delay:
+			if now >= int(e["at"]):
+				_send_now(int(e["peer"]), e["bytes"], int(e["mode"]))
+			else:
+				keep_out.append(e)
+		_out_delay = keep_out
 
 
 func _dispatch(id: int, bytes: PackedByteArray) -> void:
@@ -535,6 +568,14 @@ func _send(peer_id: int, bytes: PackedByteArray, mode: int) -> void:
 func _send_raw(peer_id: int, bytes: PackedByteArray, mode: int) -> void:
 	if api == null or peer == null:
 		return
+	if latency_ms > 0:
+		_out_delay.append({"at": Time.get_ticks_msec() + latency_ms, "peer": peer_id,
+				"bytes": bytes, "mode": mode})
+		return
+	_send_now(peer_id, bytes, mode)
+
+
+func _send_now(peer_id: int, bytes: PackedByteArray, mode: int) -> void:
 	# ENet logs "max channels: 0" when a peer vanished between poll() and send.
 	var ep := peer.get_peer(peer_id)
 	if ep == null or ep.get_state() != ENetPacketPeer.STATE_CONNECTED:
