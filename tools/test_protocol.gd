@@ -11,6 +11,7 @@ func _initialize() -> void:
 	_test_commands()
 	_test_command_batch()
 	_test_snapshot()
+	_test_events()
 	_test_invalid_packets()
 	_test_validation_and_helpers()
 	if _fail == 0:
@@ -50,7 +51,8 @@ func _test_commands() -> void:
 	_roundtrip_command({"type": NetCommands.HEAL, "seq": 6, "tick": 9}, "HEAL")
 	_roundtrip_command({"type": NetCommands.CAST, "seq": 7, "tick": 10, "slot": 3, "aim": NetCommands.AIM_TARGET, "x": -32768, "y": 32767, "target": 65535}, "CAST bounds")
 	_roundtrip_command({"type": NetCommands.CAST, "seq": 8, "tick": 11, "slot": 0, "aim": NetCommands.AIM_NONE, "x": 0, "y": 0, "target": 0}, "CAST auto")
-	_roundtrip_command({"type": NetCommands.ITEM, "seq": 9, "tick": 12, "slot": 2, "aim": NetCommands.AIM_DIR, "x": 1275, "y": -1275, "target": 7}, "ITEM")
+	_roundtrip_command({"type": NetCommands.ITEM, "seq": 9, "tick": 12, "slot": 2, "aim": NetCommands.AIM_DIR, "x": -600, "y": 800, "target": 0}, "ITEM dir")
+	_roundtrip_command({"type": NetCommands.CAST, "seq": 14, "tick": 17, "slot": 1, "aim": NetCommands.AIM_DIR, "x": -1000, "y": 1000, "target": 0}, "CAST dir")
 	_roundtrip_command({"type": NetCommands.BUY, "seq": 10, "tick": 13, "catalog_index": 0}, "BUY min")
 	_roundtrip_command({"type": NetCommands.BUY, "seq": 11, "tick": 14, "catalog_index": 255}, "BUY max")
 	_roundtrip_command({"type": NetCommands.SKILL_UP, "seq": 12, "tick": 15, "slot": 0}, "SKILL_UP min")
@@ -82,18 +84,22 @@ func _test_snapshot() -> void:
 			"net_id": 65535, "kind": 0, "team": 1, "x": -32768, "y": 32767,
 			"hp": 0, "max_hp": 65535, "mana_pct": 255, "level": 12, "flags": 15,
 			"facing": -128, "gold": 65535, "cds": [0, 255, 12, 7],
+			"data_id": 255, "max_mana": 65535,
 		},
 		{
 			"net_id": 1, "kind": 1, "team": 0, "x": 0, "y": -1,
 			"hp": 1, "max_hp": 1, "mana_pct": 0, "level": 1, "flags": 1,
 			"facing": 127, "gold": 0, "cds": [255, 0, 0, 0],
+			"data_id": 0, "max_mana": 0,
 		},
 		{
 			"net_id": 2, "kind": 2, "team": 1, "x": 1275, "y": -1275,
 			"hp": 500, "max_hp": 1000, "mana_pct": 0, "level": 255, "flags": 5,
 			"facing": 0, "gold": 0, "cds": [1, 2, 3, 4],
+			"data_id": 2, "max_mana": 0,
 		},
 	]
+	_check_eq(NetProtocol.SNAPSHOT_RECORD_SIZE, 25, "record size")
 	var bytes := NetProtocol.encode_snapshot(4294967295, records)
 	_check_eq(bytes.size(), NetProtocol.SNAPSHOT_HEADER_SIZE + 3 * NetProtocol.SNAPSHOT_RECORD_SIZE, "snapshot size")
 	var back := NetProtocol.decode_snapshot(bytes)
@@ -102,6 +108,51 @@ func _test_snapshot() -> void:
 	_check_eq(got.size(), records.size(), "snapshot count")
 	for i in records.size():
 		_check_eq(got[i], records[i], "snapshot record %d" % i)
+
+
+func _test_events() -> void:
+	var ms := NetProtocol.encode_match_start(4294967295, [0, 2, 255], [1, 3])
+	_check_eq(NetProtocol.event_type(ms), NetProtocol.EVENT_MATCH_START, "MATCH_START event type")
+	_check_eq(NetProtocol.decode_match_start(ms), {"tick": 4294967295, "dawn": [0, 2, 255], "dusk": [1, 3]}, "MATCH_START roundtrip")
+	var ms_bad := ms.duplicate()
+	ms_bad[1] = 2
+	_check_eq(NetProtocol.decode_match_start(ms_bad), null, "MATCH_START bad version")
+	var ms_trunc := ms.duplicate()
+	ms_trunc.resize(ms_trunc.size() - 1)
+	_check_eq(NetProtocol.decode_match_start(ms_trunc), null, "MATCH_START truncated")
+
+	var mo := NetProtocol.encode_match_over(1, "Dusk Heartspire destroyed")
+	_check_eq(NetProtocol.event_type(mo), NetProtocol.EVENT_MATCH_OVER, "MATCH_OVER event type")
+	_check_eq(NetProtocol.decode_match_over(mo), {"winner": 1, "reason": "Dusk Heartspire destroyed"}, "MATCH_OVER roundtrip")
+	var mo_bad := mo.duplicate()
+	mo_bad[1] = 2
+	_check_eq(NetProtocol.decode_match_over(mo_bad), null, "MATCH_OVER bad version")
+	var mo_trunc := mo.duplicate()
+	mo_trunc.resize(mo_trunc.size() - 1)
+	_check_eq(NetProtocol.decode_match_over(mo_trunc), null, "MATCH_OVER truncated")
+
+	var cf := NetProtocol.encode_cast_fx(65535, 3, -32768, 32767)
+	_check_eq(NetProtocol.event_type(cf), NetProtocol.EVENT_CAST_FX, "CAST_FX event type")
+	_check_eq(NetProtocol.decode_cast_fx(cf), {"net_id": 65535, "slot": 3, "x": -32768, "y": 32767}, "CAST_FX roundtrip")
+	var cf_bad := cf.duplicate()
+	cf_bad[1] = 2
+	_check_eq(NetProtocol.decode_cast_fx(cf_bad), null, "CAST_FX bad version")
+	var cf_trunc := cf.duplicate()
+	cf_trunc.resize(cf_trunc.size() - 1)
+	_check_eq(NetProtocol.decode_cast_fx(cf_trunc), null, "CAST_FX truncated")
+
+	var kill := NetProtocol.encode_kill(65535, 0)
+	_check_eq(NetProtocol.event_type(kill), NetProtocol.EVENT_KILL, "KILL event type")
+	_check_eq(NetProtocol.decode_kill(kill), {"killer": 65535, "victim": 0}, "KILL roundtrip")
+	var kill_bad := kill.duplicate()
+	kill_bad[1] = 9
+	_check_eq(NetProtocol.decode_kill(kill_bad), null, "KILL bad version")
+	var kill_trunc := kill.duplicate()
+	kill_trunc.resize(kill_trunc.size() - 1)
+	_check_eq(NetProtocol.decode_kill(kill_trunc), null, "KILL truncated")
+
+	_check_eq(NetProtocol.decode_kill(NetProtocol.encode_cast_fx(1, 0, 0, 0)), null, "event type mismatch")
+	_check_eq(NetProtocol.event_type(_bytes([0x99, 1])), -1, "unknown event type")
 
 
 func _test_invalid_packets() -> void:
@@ -140,6 +191,13 @@ func _test_validation_and_helpers() -> void:
 	_check(NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 3, "aim": 3, "x": -32768, "y": 32767, "target": 65535}), "validate cast")
 	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 4, "aim": 0, "x": 0, "y": 0, "target": 0}), "reject cast slot")
 	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 0, "aim": 4, "x": 0, "y": 0, "target": 0}), "reject cast aim")
+	_check(NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 3, "aim": NetCommands.AIM_DIR, "x": -1000, "y": 1000, "target": 0}), "validate dir aim")
+	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 0, "aim": NetCommands.AIM_DIR, "x": 1001, "y": 0, "target": 0}), "reject large dir aim")
+	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 0, "aim": NetCommands.AIM_NONE, "x": 1, "y": 0, "target": 0}), "reject nonzero none aim")
+	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 0, "aim": NetCommands.AIM_DIR, "x": 0, "y": 1000, "target": 7}), "reject dir aim with target")
+	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 0, "aim": NetCommands.AIM_POINT, "x": 0, "y": 0, "target": 7}), "reject point aim with target")
+	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 0, "aim": NetCommands.AIM_TARGET, "x": 0, "y": 0, "target": 0}), "reject target aim without target")
+	_check(NetCommands.validate({"type": NetCommands.ITEM, "seq": 0, "tick": 0, "slot": 5, "aim": NetCommands.AIM_POINT, "x": -32768, "y": 32767, "target": 0}), "validate point aim")
 	_check(not NetCommands.validate({"type": NetCommands.BUY, "seq": 0, "tick": 0, "catalog_index": 256}), "reject buy index")
 	_check(not NetCommands.validate({"type": NetCommands.SKILL_UP, "seq": 0, "tick": 0, "slot": 4}), "reject skill slot")
 	_check(not NetCommands.validate({"type": NetCommands.ATTACK, "seq": 0, "tick": 0, "target_net_id": 65536}), "reject attack target")
@@ -158,6 +216,11 @@ func _test_validation_and_helpers() -> void:
 	_check(NetCommands.move_vector(1000, 0).is_equal_approx(Vector2.RIGHT), "move vector unit")
 	_check(NetCommands.move_vector(3000, 4000).is_equal_approx(Vector2(0.6, 0.8)), "move vector normalized")
 	_check_eq(NetCommands.move_vector(0, 0), Vector2.ZERO, "move vector zero")
+	_check_eq(NetCommands.quantize_dir(Vector2(3, 4)), Vector2i(600, 800), "quantize dir normalizes")
+	_check_eq(NetCommands.quantize_dir(Vector2.ZERO), Vector2i.ZERO, "quantize dir zero")
+	_check(NetCommands.dir_vector(-600, 800).is_equal_approx(Vector2(-0.6, 0.8)), "dir vector negative")
+	_check(NetCommands.dir_vector(2500, 0).is_equal_approx(Vector2.RIGHT), "dir vector tolerates length")
+	_check_eq(NetCommands.dir_vector(0, 0), Vector2.ZERO, "dir vector zero")
 
 	for i in 5:
 		_check_eq(NetCommands.rate_ok(i), i < NetCommands.MAX_PER_TICK, "rate_ok %d" % i)

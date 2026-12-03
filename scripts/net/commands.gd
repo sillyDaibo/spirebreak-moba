@@ -9,6 +9,12 @@ extends RefCounted
 ##
 ## Coordinates are world pixels / 4, so a 5100 px map fits in an i16.
 ## MOVE carries a direction scaled by MOVE_SCALE (a unit vector is 1000).
+##
+## Cast / item aim (CAST and ITEM payloads):
+##   AIM_NONE   -> x = y = target = 0
+##   AIM_POINT  -> x, y = world position, px / 4
+##   AIM_DIR    -> x, y = unit direction x DIR_SCALE (not a world position)
+##   AIM_TARGET -> target = target net_id; x, y ignored
 
 const MOVE := 1
 const ATTACK := 2
@@ -24,6 +30,7 @@ const HEADER_SIZE := 6
 ## A server accepts at most this many commands from one player per simulation tick.
 const MAX_PER_TICK := 4
 const MOVE_SCALE := 1000.0
+const DIR_SCALE := 1000.0
 const POS_SCALE := 4.0
 const I16_MIN := -32768
 const I16_MAX := 32767
@@ -111,9 +118,21 @@ static func validate(cmd: Dictionary) -> bool:
 			var aim := int(cmd.get("aim", -1))
 			if aim < AIM_NONE or aim > AIM_TARGET:
 				return false
-			if not _in_i16(int(cmd.get("x", 0))) or not _in_i16(int(cmd.get("y", 0))):
+			var x := int(cmd.get("x", 0))
+			var y := int(cmd.get("y", 0))
+			var target := int(cmd.get("target", 0))
+			if not _in_u16(target):
 				return false
-			return _in_u16(int(cmd.get("target", 0)))
+			match aim:
+				AIM_NONE:
+					return x == 0 and y == 0 and target == 0
+				AIM_DIR:
+					# Direction is a unit vector x1000, never a world point.
+					return target == 0 and absi(x) <= int(DIR_SCALE) and absi(y) <= int(DIR_SCALE)
+				AIM_POINT:
+					return target == 0 and _in_i16(x) and _in_i16(y)
+				AIM_TARGET:
+					return target > 0
 		BUY:
 			return _in_u8(int(cmd.get("catalog_index", -1)))
 		SKILL_UP:
@@ -147,6 +166,22 @@ static func move_vector(dx: int, dy: int) -> Vector2:
 static func quantize_move(v: Vector2) -> Vector2i:
 	var q := v * MOVE_SCALE
 	return Vector2i(clampi(roundi(q.x), I16_MIN, I16_MAX), clampi(roundi(q.y), I16_MIN, I16_MAX))
+
+
+## Unit vector -> the i16 pair stored in an AIM_DIR payload (normalizes `v` first).
+static func quantize_dir(v: Vector2) -> Vector2i:
+	if v.length_squared() < 0.000001:
+		return Vector2i.ZERO
+	var q := v.normalized() * DIR_SCALE
+	return Vector2i(clampi(roundi(q.x), I16_MIN, I16_MAX), clampi(roundi(q.y), I16_MIN, I16_MAX))
+
+
+## AIM_DIR payload -> a unit vector (tolerates any length, zero stays zero).
+static func dir_vector(x: int, y: int) -> Vector2:
+	var v := Vector2(float(x), float(y))
+	if v.length_squared() < 0.000001:
+		return Vector2.ZERO
+	return v.normalized()
 
 
 ## World pixels -> the px/4 coordinate used by every payload.

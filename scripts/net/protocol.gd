@@ -7,13 +7,22 @@ extends RefCounted
 ## little endian. See docs/net/NETWORK_PLAN.md sections 5 and 6.
 ##
 ## Command:  u8 type, u8 seq, u32 tick, payload        (payload layout in NetCommands)
-## Snapshot: u8 magic (0x53), u8 version (1), u32 tick, u16 count, count x 22 bytes.
+## Snapshot: u8 magic (0x53), u8 version (1), u32 tick, u16 count, count x 25 bytes.
+## Event:    u8 event_type, u8 version, payload        (reliable, see encode_* below)
 
 const SNAPSHOT_MAGIC := 0x53
 const SNAPSHOT_VERSION := 1
 const SNAPSHOT_HEADER_SIZE := 8
-const SNAPSHOT_RECORD_SIZE := 22
+const SNAPSHOT_RECORD_SIZE := 25
 const SNAPSHOT_MAX_COUNT := 65535
+
+## Reliable event ids / version (ENet reliable channel).
+const EVENT_VERSION := 1
+const EVENT_MATCH_START := 0x10
+const EVENT_MATCH_OVER := 0x11
+const EVENT_CAST_FX := 0x12
+const EVENT_KILL := 0x13
+const EVENT_HEADER_SIZE := 2
 
 ## Snapshot record flags.
 const FLAG_ALIVE := 1
@@ -114,7 +123,8 @@ static func decode_commands(bytes: PackedByteArray) -> Array:
 # ---------------- snapshots ----------------
 
 ## `records` is an Array of dictionaries with the keys:
-## net_id, kind, team, x, y, hp, max_hp, mana_pct, level, flags, facing, gold, cds.
+## net_id, kind, team, x, y, hp, max_hp, mana_pct, level, flags, facing, gold, cds,
+## data_id, max_mana.
 ## Values outside the wire ranges are clamped (the server owns correctness).
 static func encode_snapshot(tick: int, records: Array) -> PackedByteArray:
 	var count := mini(records.size(), SNAPSHOT_MAX_COUNT)
@@ -143,6 +153,8 @@ static func encode_snapshot(tick: int, records: Array) -> PackedByteArray:
 		for k in 4:
 			var cd := int(cds[k]) if k < cds.size() else 0
 			b.encode_u8(off + 18 + k, clampi(cd, 0, 255))
+		b.encode_u8(off + 22, clampi(int(r.get("data_id", 0)), 0, 255))
+		b.encode_u16(off + 23, clampi(int(r.get("max_mana", 0)), 0, 65535))
 		off += SNAPSHOT_RECORD_SIZE
 	return b
 
@@ -180,9 +192,139 @@ static func decode_snapshot(bytes: PackedByteArray) -> Dictionary:
 				bytes.decode_u8(off + 20),
 				bytes.decode_u8(off + 21),
 			],
+			"data_id": bytes.decode_u8(off + 22),
+			"max_mana": bytes.decode_u16(off + 23),
 		}
 		off += SNAPSHOT_RECORD_SIZE
 	return {"tick": tick, "records": records}
+
+
+# ---------------- reliable events ----------------
+
+## MATCH_START: u32 tick, u8 dawn_count, u8 dusk_count, each count x u8 roster index.
+static func encode_match_start(tick: int, dawn: Array, dusk: Array) -> PackedByteArray:
+	var dc := mini(dawn.size(), 255)
+	var sc := mini(dusk.size(), 255)
+	var b := PackedByteArray()
+	b.resize(EVENT_HEADER_SIZE + 4 + 2 + dc + sc)
+	b.encode_u8(0, EVENT_MATCH_START)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u32(2, tick & 0xFFFFFFFF)
+	b.encode_u8(6, dc)
+	b.encode_u8(7, sc)
+	var off := 8
+	for i in dc:
+		b.encode_u8(off, clampi(int(dawn[i]), 0, 255))
+		off += 1
+	for i in sc:
+		b.encode_u8(off, clampi(int(dusk[i]), 0, 255))
+		off += 1
+	return b
+
+
+## Returns {"tick": int, "dawn": Array[int], "dusk": Array[int]} or null.
+static func decode_match_start(bytes: PackedByteArray) -> Variant:
+	if not _event_header_ok(bytes, EVENT_MATCH_START) or bytes.size() < 8:
+		return null
+	var dc := bytes.decode_u8(6)
+	var sc := bytes.decode_u8(7)
+	if bytes.size() < 8 + dc + sc:
+		return null
+	var dawn: Array = []
+	var dusk: Array = []
+	var off := 8
+	for i in dc:
+		dawn.append(bytes.decode_u8(off))
+		off += 1
+	for i in sc:
+		dusk.append(bytes.decode_u8(off))
+		off += 1
+	return {"tick": bytes.decode_u32(2), "dawn": dawn, "dusk": dusk}
+
+
+## MATCH_OVER: u8 winner, u8 reason_len, reason_len x UTF-8 bytes.
+static func encode_match_over(winner: int, reason: String) -> PackedByteArray:
+	var raw := reason.to_utf8_buffer()
+	var n := mini(raw.size(), 255)
+	var b := PackedByteArray()
+	b.resize(EVENT_HEADER_SIZE + 2 + n)
+	b.encode_u8(0, EVENT_MATCH_OVER)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u8(2, clampi(winner, 0, 255))
+	b.encode_u8(3, n)
+	for i in n:
+		b.encode_u8(4 + i, raw[i])
+	return b
+
+
+## Returns {"winner": int, "reason": String} or null.
+static func decode_match_over(bytes: PackedByteArray) -> Variant:
+	if not _event_header_ok(bytes, EVENT_MATCH_OVER) or bytes.size() < 4:
+		return null
+	var n := bytes.decode_u8(3)
+	if bytes.size() < 4 + n:
+		return null
+	var raw := bytes.slice(4, 4 + n)
+	return {"winner": bytes.decode_u8(2), "reason": raw.get_string_from_utf8()}
+
+
+## CAST_FX: u16 net_id, u8 slot, i16 x, i16 y (world position, px / 4).
+static func encode_cast_fx(net_id: int, slot: int, x: int, y: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(EVENT_HEADER_SIZE + 7)
+	b.encode_u8(0, EVENT_CAST_FX)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u16(2, clampi(net_id, 0, 65535))
+	b.encode_u8(4, clampi(slot, 0, 255))
+	_put_i16(b, 5, x)
+	_put_i16(b, 7, y)
+	return b
+
+
+## Returns {"net_id": int, "slot": int, "x": int, "y": int} or null.
+static func decode_cast_fx(bytes: PackedByteArray) -> Variant:
+	if not _event_header_ok(bytes, EVENT_CAST_FX) or bytes.size() < EVENT_HEADER_SIZE + 7:
+		return null
+	return {
+		"net_id": bytes.decode_u16(2),
+		"slot": bytes.decode_u8(4),
+		"x": _get_i16(bytes, 5),
+		"y": _get_i16(bytes, 7),
+	}
+
+
+## KILL: u16 killer_net_id, u16 victim_net_id (0 = no credited killer).
+static func encode_kill(killer: int, victim: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(EVENT_HEADER_SIZE + 4)
+	b.encode_u8(0, EVENT_KILL)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u16(2, clampi(killer, 0, 65535))
+	b.encode_u16(4, clampi(victim, 0, 65535))
+	return b
+
+
+## Returns {"killer": int, "victim": int} or null.
+static func decode_kill(bytes: PackedByteArray) -> Variant:
+	if not _event_header_ok(bytes, EVENT_KILL) or bytes.size() < EVENT_HEADER_SIZE + 4:
+		return null
+	return {"killer": bytes.decode_u16(2), "victim": bytes.decode_u16(4)}
+
+
+## Event id of a packet, or -1 when the header is missing/unknown.
+static func event_type(bytes: PackedByteArray) -> int:
+	if bytes.size() < EVENT_HEADER_SIZE:
+		return -1
+	var t := bytes.decode_u8(0)
+	if t < EVENT_MATCH_START or t > EVENT_KILL:
+		return -1
+	return t
+
+
+static func _event_header_ok(bytes: PackedByteArray, type: int) -> bool:
+	return bytes.size() >= EVENT_HEADER_SIZE \
+			and bytes.decode_u8(0) == type \
+			and bytes.decode_u8(1) == EVENT_VERSION
 
 
 # ---------------- little-endian helpers ----------------
