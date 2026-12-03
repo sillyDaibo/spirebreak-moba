@@ -23,6 +23,8 @@
 - 客户端预测 / 回滚
 - Delta 压缩、兴趣管理、视野裁剪
 - 观战、回放、反作弊系统（只依赖服务端权威）
+- **确定性/帧同步**：MVP 客户端不跑模拟，所以不需要跨端确定性。现有全局 RNG 保持不动，
+  避免行为漂移；等以后做 lockstep 再收敛。
 
 ---
 
@@ -171,7 +173,7 @@ MVP 至少实现：
 
 | Workstream | 只改这些 |
 |---|---|
-| **A. net-core** | `scripts/net/net_mode.gd`, `scripts/net/protocol.gd`, `scripts/net/commands.gd`, `scripts/match.gd`, `scripts/units/hero.gd`, `scripts/units/unit.gd`, `tools/sim_match.gd`, `tools/test_determinism.sh`, `docs/net/baseline_seeds.txt` |
+| **A. net-core** | `scripts/net/net_mode.gd`, `scripts/net/protocol.gd`, `scripts/net/commands.gd`, `scripts/match.gd`, `scripts/units/hero.gd`, `scripts/units/unit.gd`, `tools/sim_match.gd`, `tools/test_protocol.gd` |
 | **B. server** | `scripts/net/server.gd`, `scripts/net/room.gd`, `tools/serve.gd`, `tools/serve_room.gd` |
 | **C. client** | `scripts/net/client.gd`, `scripts/net/lobby_ui.gd`, `scenes/net_lobby.tscn`, `scripts/ui/net_lobby.gd` |
 | **D. infra** | `tools/export_server.sh`, `tools/deploy.sh`, `tools/load_test.gd`, `deploy/spirebreak-server.service`, `docs/DEPLOY.md` |
@@ -179,6 +181,7 @@ MVP 至少实现：
 **A 必须留下清楚的 seam**（空实现即可）：
 - `Arena.mode`
 - `Arena.apply_command(player_net_id, cmd)`（SERVER 用）
+- `Arena.build_snapshot() -> PackedByteArray`（SERVER 用）
 - `Arena.hydrate_snapshot(bytes)` / `Arena.set_local_player_net_id(id)`（CLIENT 用）
 - `Hero.apply_command(cmd)`（把命令翻译成现有 API）
 - `Arena.net_id_next` / `Arena.by_net_id`
@@ -202,7 +205,8 @@ env -u DISPLAY godot --headless --path . --fixed-fps 60 \
 
 各 workstream 的验收：
 
-- **A**：`seed=1..12` 结果和 baseline 一致；单机标题→选人→对局仍可玩；`--autopilot` 正常。
+- **A**：`seed=1..12` 结果和 `docs/net/baseline_seeds.txt` **完全一致**（LOCAL 路径不允许有任何行为变化）；
+  单机标题→选人→对局仍可玩；`--autopilot` 正常；protocol 编解码往返测试通过。
 - **B**：`tools/serve.gd` + `tools/load_test.gd --clients=10` 从本机跑完整局；服务端
   CPU < 0.2 core、RSS < 300MB；日志有每局 tick/带宽统计。
 - **C**：本机起服务器 + 1 个真实客户端，能移动/攻击/放技能/买装备/打完一局。
