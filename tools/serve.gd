@@ -9,6 +9,7 @@ extends SceneTree
 ##   name=...       server name used in logs
 ##   speed=1        Arena simulation substeps (debug fast-forward; 1 = real time)
 ##   duration=0     quit after N seconds (0 = run forever; useful for measurements)
+##   latency_ms=0   artificial link latency (test only; commands and snapshots are delayed)
 ##
 ## Every 5 s it prints tick, players, room state, traffic, snapshot size, tick cost, RSS and CPU.
 
@@ -18,6 +19,7 @@ var opts := {
 	"speed": "1",
 	"duration": "0",
 	"report": "5",
+	"latency_ms": "0",
 }
 
 var server: GameServer
@@ -39,14 +41,15 @@ func _initialize() -> void:
 	server.port = int(opts["port"])
 	server.server_name = str(opts["name"])
 	server.sim_substeps = maxi(1, int(opts["speed"]))
+	server.latency_ms = maxi(0, int(opts["latency_ms"]))
 	root.add_child(server)
 
 	started_ms = Time.get_ticks_msec()
 	last_report_ms = started_ms
 	last_cpu_s = _cpu_seconds()
 	last_cpu_ms = started_ms
-	print("SERVE options port=%s name=%s speed=%s duration=%s" %
-			[opts["port"], opts["name"], opts["speed"], opts["duration"]])
+	print("SERVE options port=%s name=%s speed=%s duration=%s latency_ms=%s" %
+			[opts["port"], opts["name"], opts["speed"], opts["duration"], opts["latency_ms"]])
 
 
 func _process(_delta: float) -> bool:

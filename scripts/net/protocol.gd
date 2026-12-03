@@ -7,13 +7,13 @@ extends RefCounted
 ## little endian. See docs/net/NETWORK_PLAN.md sections 5 and 6.
 ##
 ## Command:  u8 type, u8 seq, u32 tick, payload        (payload layout in NetCommands)
-## Snapshot: u8 magic (0x53), u8 version (1), u32 tick, u16 count, count x 25 bytes.
+## Snapshot: u8 magic (0x53), u8 version (1), u32 tick, u16 count, count x 27 bytes.
 ## Event:    u8 event_type, u8 version, payload        (see encode_* below)
 
 const SNAPSHOT_MAGIC := 0x53
 const SNAPSHOT_VERSION := 1
 const SNAPSHOT_HEADER_SIZE := 8
-const SNAPSHOT_RECORD_SIZE := 25
+const SNAPSHOT_RECORD_SIZE := 27
 const SNAPSHOT_MAX_COUNT := 65535
 
 ## Event ids / version. MATCH_START / MATCH_OVER / KILL are reliable, the FX stream is
@@ -149,7 +149,7 @@ static func decode_commands(bytes: PackedByteArray) -> Array:
 
 ## `records` is an Array of dictionaries with the keys:
 ## net_id, kind, team, x, y, hp, max_hp, mana_pct, level, flags, facing, gold, cds,
-## data_id, max_mana.
+## data_id, max_mana, move_speed.
 ## Values outside the wire ranges are clamped (the server owns correctness).
 static func encode_snapshot(tick: int, records: Array) -> PackedByteArray:
 	var count := mini(records.size(), SNAPSHOT_MAX_COUNT)
@@ -180,6 +180,7 @@ static func encode_snapshot(tick: int, records: Array) -> PackedByteArray:
 			b.encode_u8(off + 18 + k, clampi(cd, 0, 255))
 		b.encode_u8(off + 22, clampi(int(r.get("data_id", 0)), 0, 255))
 		b.encode_u16(off + 23, clampi(int(r.get("max_mana", 0)), 0, 65535))
+		b.encode_u16(off + 25, clampi(int(r.get("move_speed", 0)), 0, 65535))
 		off += SNAPSHOT_RECORD_SIZE
 	return b
 
@@ -219,6 +220,7 @@ static func decode_snapshot(bytes: PackedByteArray) -> Dictionary:
 			],
 			"data_id": bytes.decode_u8(off + 22),
 			"max_mana": bytes.decode_u16(off + 23),
+			"move_speed": bytes.decode_u16(off + 25),
 		}
 		off += SNAPSHOT_RECORD_SIZE
 	return {"tick": tick, "records": records}

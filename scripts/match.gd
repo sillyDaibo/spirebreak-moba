@@ -42,6 +42,15 @@ var by_net_id := {}
 var _local_player_net_id := 0
 ## CLIENT interpolation history (receipt time + net_id -> record).
 const CLIENT_INTERP_DELAY := 0.1
+## CLIENT local hero prediction: snap the predicted position when it drifts this far from
+## the authoritative one; otherwise ease toward it. Only the local hero is predicted.
+const PREDICT_SNAP_PX := 120.0
+const PREDICT_CORRECT_K := 0.2
+const PREDICT_SNAP_INTERVAL := 0.05
+var predicted_pos := Vector2.ZERO
+var _pred_server_pos := Vector2.ZERO
+var _pred_speed := 0.0
+var _pred_last_snap_t := 0.0
 var _snapshots: Array = []
 var _miss := {}
 ## CLIENT: units removed from the snapshot stay a moment so WorldView can play their death.
@@ -292,6 +301,7 @@ func _snapshot_record(u: Unit) -> Dictionary:
 	var cds := [0, 0, 0, 0]
 	var facing := 0
 	var data_id := 0
+	var move_speed := 0
 	if u is Hero:
 		var h := u as Hero
 		level = h.level
@@ -299,6 +309,7 @@ func _snapshot_record(u: Unit) -> Dictionary:
 		max_mana = clampi(roundi(h.max_mana), 0, 65535)
 		gold = clampi(h.gold, 0, 65535)
 		data_id = _roster_index_of(h.data)
+		move_speed = clampi(roundi(h.cur_speed() / NetCommands.POS_SCALE), 0, 65535)
 		if h.recall_t > 0.0:
 			flags |= NetProtocol.FLAG_RECALLING
 		if h.attack_command or h.anim_t > 0.0:
@@ -329,6 +340,7 @@ func _snapshot_record(u: Unit) -> Dictionary:
 		"cds": cds,
 		"data_id": data_id,
 		"max_mana": max_mana,
+		"move_speed": move_speed,
 	}
 
 
@@ -377,6 +389,7 @@ func hydrate_snapshot(bytes: PackedByteArray) -> void:
 			if u == null:
 				continue
 		_apply_snapshot_record(u, r)
+	_correct_local_prediction(recs, now)
 	for id in by_net_id.keys():
 		if recs.has(id):
 			continue
@@ -476,6 +489,10 @@ func _create_net_unit(r: Dictionary) -> Unit:
 		player = u
 		u.is_player = true
 		cam_focus = u.position
+		predicted_pos = u.position
+		_pred_server_pos = u.position
+		_pred_speed = (u as Hero).cur_speed()
+		_pred_last_snap_t = Time.get_ticks_msec() / 1000.0
 		_setup_client_hud()
 	return u
 
@@ -522,6 +539,59 @@ func _apply_snapshot_record(u: Unit, r: Dictionary) -> void:
 		u.max_hp = maxf(float(int(r["max_hp"])), 1.0)
 		u.hp = clampf(float(int(r["hp"])), 0.0, u.max_hp)
 		u.visible = true
+
+
+## CLIENT: the local hero is integrated ahead of the snapshot. Every snapshot only corrects it:
+## small drift is eased (rate limited by the snapshot interval), large drift snaps.
+func _correct_local_prediction(recs: Dictionary, now: float) -> void:
+	if _local_player_net_id == 0 or player == null or not is_instance_valid(player):
+		return
+	var r = recs.get(_local_player_net_id)
+	if r == null:
+		return
+	_pred_server_pos = NetCommands.dequantize_pos(int(r["x"]), int(r["y"]))
+	_pred_speed = float(int(r.get("move_speed", 0))) * NetCommands.POS_SCALE
+	if not _prediction_enabled():
+		predicted_pos = _pred_server_pos
+	else:
+		var dt := maxf(now - _pred_last_snap_t, 0.001)
+		var k := clampf(PREDICT_CORRECT_K * (dt / PREDICT_SNAP_INTERVAL), 0.15, 0.3)
+		if predicted_pos.distance_to(_pred_server_pos) > PREDICT_SNAP_PX:
+			predicted_pos = _pred_server_pos
+		else:
+			predicted_pos = predicted_pos.lerp(_pred_server_pos, k)
+	player.position = predicted_pos
+	_pred_last_snap_t = now
+
+
+## Prediction is only safe while the server and the client agree on a plain walk: death,
+## stun, dash and recall all move the hero through server-only state, so follow the snapshot.
+func _prediction_enabled() -> bool:
+	if player == null or not is_instance_valid(player) or not player.alive:
+		return false
+	return player.stun_t <= 0.0 and player.dash.is_empty() and player.recall_t <= 0.0
+
+
+## CLIENT: one frame of local movement, integrated from the snapshot speed.
+func _step_local_prediction(delta: float) -> void:
+	if _local_player_net_id == 0 or player == null or not is_instance_valid(player):
+		return
+	if not _prediction_enabled():
+		# Dead / stunned / dashing / recalling: the position comes from interpolated snapshots.
+		predicted_pos = player.position
+		return
+	var dir := _client_move_dir()
+	if dir.length_squared() > 0.0001:
+		predicted_pos += dir.normalized() * _pred_speed * delta
+		predicted_pos = predicted_pos.clamp(Vector2(40, 40), map.map_size - Vector2(40, 40))
+	player.position = predicted_pos
+
+
+func _client_move_dir() -> Vector2:
+	var c := NetClient.instance
+	if c == null or not is_instance_valid(c):
+		return Vector2.ZERO
+	return c.local_move_dir()
 
 
 func _remove_net_unit(id: int) -> void:
@@ -715,6 +785,8 @@ func _interpolate_units() -> void:
 	var ra: Dictionary = a["rec"]
 	var rb: Dictionary = b["rec"]
 	for id in by_net_id.keys():
+		if id == _local_player_net_id and _prediction_enabled():
+			continue
 		var u: Unit = by_net_id.get(id)
 		if u == null or not is_instance_valid(u):
 			continue
@@ -737,6 +809,10 @@ func set_local_player_net_id(id: int) -> void:
 		player = u
 		u.is_player = true
 		cam_focus = u.position
+		predicted_pos = u.position
+		_pred_server_pos = u.position
+		_pred_speed = (u as Hero).cur_speed()
+		_pred_last_snap_t = Time.get_ticks_msec() / 1000.0
 		_setup_client_hud()
 
 
@@ -765,6 +841,7 @@ func _process(delta: float) -> void:
 	if mode == NetMode.Mode.CLIENT:
 		_free_pending(delta)
 		_interpolate_units()
+		_step_local_prediction(delta)
 		_decay_hit_flash(delta)
 	if player == null:
 		if mode == NetMode.Mode.CLIENT:

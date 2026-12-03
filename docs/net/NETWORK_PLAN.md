@@ -20,7 +20,7 @@
 ### MVP 明确不做
 - 账号、匹配、排行榜、数据库
 - 断线重连
-- 客户端预测 / 回滚
+- 客户端预测 / 回滚（仅本地英雄移动预测，见 6.0；技能、伤害和回滚不做）
 - Delta 压缩、兴趣管理、视野裁剪
 - 观战、回放、反作弊系统（只依赖服务端权威）
 - **确定性/帧同步**：MVP 客户端不跑模拟，所以不需要跨端确定性。现有全局 RNG 保持不动，
@@ -58,7 +58,7 @@
 2. **复用 `Arena` 作为状态容器**。`WorldView` 不需要知道网络的存在。
 3. **输入复用 `Hero` 现有 API**。网络命令最终调用 `command_move` / `command_attack` /
    `cast` / `use_item` / `start_recall` / `cast_heal` / `buy`，和 `BotBrain` 完全同一条路径。
-4. **MVP 只做插值，不做预测**。先保证正确，再优化手感。
+4. **MVP 默认只做插值；本地英雄移动预测是唯一例外**（见 6.0，不做技能/伤害预测和回滚）。
 
 ---
 
@@ -128,7 +128,7 @@ u8  magic = 0x53 ('S')
 u8  version = 1
 u32 tick
 u16 count
-count × 25 bytes:
+count × 27 bytes:
   u16 net_id
   u8  kind        # 0 hero, 1 creep, 2 structure, 3 neutral
   u8  team
@@ -147,12 +147,23 @@ count × 25 bytes:
                   # structure: tier (0 outer, 1 inner, 2 heartspire)
                   # neutral: 0 small, 1 big
   u16 max_mana    # 英雄最大法力；非英雄填 0
+  u16 move_speed  # 英雄当前移动速度 / 4 (px/s)；非英雄填 0
 ```
 
-约 25B × 70 实体 ≈ 1.75KB/帧，20Hz ≈ 35KB/s/客户端。MVP 够用。
+约 27B × 70 实体 ≈ 1.9KB/帧，20Hz ≈ 38KB/s/客户端。MVP 够用。
 客户端用最近两个快照做 **100ms 延迟插值**；`hp/mana/level/flags` 直接取最新值。
 `data_id` 是客户端恢复模型/兵种/建筑层级的唯一依据；英雄下标越界时客户端才降级使用
 net_id 顺序，并打印 warning。
+`move_speed` 只用于本地英雄移动预测；非本地单位仍然只做插值。
+
+### 6.0 本地英雄移动预测（CLIENT）
+
+- 仅本地玩家英雄参与，技能 / 伤害 / 死亡 / 眩晕 / 冲刺 / 回城不预测。
+- 客户端每帧用 `move_speed` 和当前输入方向积分 `predicted_pos`，因此输入 1~2 帧内生效。
+- 快照到达时，本地英雄跳过 100ms 插值，直接用服务端位置校正：
+  - 误差 > 120px 直接吸附；
+  - 否则按快照间隔归一化后以 k ∈ [0.15, 0.3] 缓动。
+- 其他单位继续只用插值。预测只改位置，不调用 `_step()`，不产生任何伤害/结算。
 
 ### CAST / ITEM 的 aim 编码（固定第 5 节语义）
 
