@@ -285,14 +285,18 @@ func _snapshot_record(u: Unit) -> Dictionary:
 		flags |= NetProtocol.FLAG_STUNNED
 	var level := 1
 	var mana_pct := 0
+	var max_mana := 0
 	var gold := 0
 	var cds := [0, 0, 0, 0]
 	var facing := 0
+	var data_id := 0
 	if u is Hero:
 		var h := u as Hero
 		level = h.level
 		mana_pct = clampi(roundi(255.0 * h.mana / maxf(h.max_mana, 1.0)), 0, 255)
+		max_mana = clampi(roundi(h.max_mana), 0, 65535)
 		gold = clampi(h.gold, 0, 65535)
+		data_id = _roster_index_of(h.data)
 		if h.recall_t > 0.0:
 			flags |= NetProtocol.FLAG_RECALLING
 		if h.attack_command or h.anim_t > 0.0:
@@ -300,6 +304,13 @@ func _snapshot_record(u: Unit) -> Dictionary:
 		for i in 4:
 			cds[i] = clampi(ceili(h.cds[i] / 0.1), 0, 255)
 		facing = clampi(roundi(h.facing.angle() * 128.0 / PI), -128, 127)
+	elif u is Creep:
+		var c := u as Creep
+		data_id = 2 if c.is_siege else (1 if c.is_ranged else 0)
+	elif u is Structure:
+		data_id = (u as Structure).tier
+	elif u is NeutralMob:
+		data_id = _neutral_data_id(u)
 	return {
 		"net_id": u.net_id,
 		"kind": int(u.kind),
@@ -314,7 +325,28 @@ func _snapshot_record(u: Unit) -> Dictionary:
 		"facing": facing,
 		"gold": gold,
 		"cds": cds,
+		"data_id": data_id,
+		"max_mana": max_mana,
 	}
+
+
+## Roster index of a hero, or 255 when it is not part of config.roster.
+func _roster_index_of(d: HeroData) -> int:
+	if d == null:
+		return 255
+	for i in config.roster.size():
+		var rd := config.roster[i]
+		if rd == d or (rd != null and rd.id == d.id):
+			return i
+	return 255
+
+
+## 0 = small camp, 1 = big camp.
+func _neutral_data_id(u: Unit) -> int:
+	var m := u as NeutralMob
+	if m == null or m.camp_index < 0 or m.camp_index >= camps.size():
+		return 0
+	return 1 if bool(camps[m.camp_index].get("big", false)) else 0
 
 
 ## CLIENT: replace presentation state with an authoritative snapshot. Unknown net_ids are
@@ -355,11 +387,17 @@ func _create_net_unit(r: Dictionary) -> Unit:
 	var id := int(r["net_id"])
 	var kind := int(r["kind"])
 	var team := int(r["team"])
+	var data_id := int(r.get("data_id", 0))
 	var pos := NetCommands.dequantize_pos(int(r["x"]), int(r["y"]))
 	var u: Unit = null
 	match kind:
 		Unit.Kind.HERO:
-			var data := _net_hero_data(id)
+			var data: HeroData = null
+			if data_id < config.roster.size():
+				data = config.roster[data_id]
+			if data == null:
+				push_warning("net: invalid hero data_id %d for net_id %d, falling back" % [data_id, id])
+				data = _net_hero_data(id)
 			if data == null:
 				return null
 			var h := Hero.new()
@@ -371,8 +409,20 @@ func _create_net_unit(r: Dictionary) -> Unit:
 			heroes.append(h)
 			u = h
 		Unit.Kind.CREEP:
+			var stats: UnitStats = config.creep_melee
+			var siege := false
+			match data_id:
+				1:
+					stats = config.creep_ranged
+				2:
+					stats = config.creep_siege
+					siege = true
+			if stats == null:
+				stats = config.creep_melee
+			if stats == null:
+				return null
 			var c := Creep.new()
-			c.setup(config.creep_melee, team, self, creep_path[team], 1.0, false)
+			c.setup(stats, team, self, creep_path[team], 1.0, siege)
 			c.position = pos
 			c.name = "NetCreep_%d" % id
 			units_root.add_child(c)
@@ -380,14 +430,23 @@ func _create_net_unit(r: Dictionary) -> Unit:
 			u = c
 		Unit.Kind.STRUCTURE:
 			var s := Structure.new()
-			# Structures are the first net_ids, in map scene order (same on both ends).
+			var tier := data_id
 			var srcs := map.get_structures()
-			var idx := id - 1
-			if idx >= 0 and idx < srcs.size():
-				var src := srcs[idx] as Structure
-				s.team_id = src.team_id
-				s.tier = src.tier
+			var src: Structure = null
+			for cand in srcs:
+				var cs := cand as Structure
+				if cs != null and cs.tier == tier and cs.team_id == team:
+					src = cs
+					break
+			if src == null:
+				# Legacy fallback: structures used to be identified by net_id order.
+				var idx := id - 1
+				if idx >= 0 and idx < srcs.size():
+					src = srcs[idx] as Structure
+			if src != null:
 				s.stats = src.stats
+			s.team_id = team
+			s.tier = tier
 			s.position = pos
 			s.name = "NetStructure_%d" % id
 			units_root.add_child(s)
@@ -396,10 +455,12 @@ func _create_net_unit(r: Dictionary) -> Unit:
 			structures.append(s)
 			u = s
 		Unit.Kind.NEUTRAL:
-			if config.camp_monster == null:
+			var big := data_id == 1
+			var stats: UnitStats = config.camp_monster_big if big and config.camp_monster_big != null else config.camp_monster
+			if stats == null:
 				return null
 			var m := NeutralMob.new()
-			m.setup(config.camp_monster, self, pos)
+			m.setup(stats, self, pos)
 			m.name = "NetNeutral_%d" % id
 			units_root.add_child(m)
 			units.append(m)
@@ -417,9 +478,8 @@ func _create_net_unit(r: Dictionary) -> Unit:
 	return u
 
 
-## Net_id layout is deterministic: structures first (map order), then heroes
-## (dawn lineup, then dusk lineup). Snapshot records carry no data_id, so the client
-## recovers the hero from that order (see the report's known gap).
+## Fallback when a snapshot carries an unknown hero data_id: the deterministic net_id
+## layout (structures first, then dawn lineup, then dusk lineup) still identifies the hero.
 func _net_hero_data(net_id: int) -> HeroData:
 	var idx := net_id - _map_structure_count - 1
 	if idx >= 0 and idx < _hero_net_order.size():
@@ -444,6 +504,9 @@ func _apply_snapshot_record(u: Unit, r: Dictionary) -> void:
 			h._recalc_stats()
 		h.max_hp = maxf(float(int(r["max_hp"])), 1.0)
 		h.hp = clampf(float(int(r["hp"])), 0.0, h.max_hp)
+		var mm := float(int(r.get("max_mana", 0)))
+		if mm > 0.0:
+			h.max_mana = mm
 		h.mana = h.max_mana * float(int(r["mana_pct"])) / 255.0
 		h.gold = int(r["gold"])
 		h.facing = Vector2.from_angle(int(r["facing"]) * PI / 128.0)

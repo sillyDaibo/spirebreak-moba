@@ -128,7 +128,7 @@ u8  magic = 0x53 ('S')
 u8  version = 1
 u32 tick
 u16 count
-count × 22 bytes:
+count × 25 bytes:
   u16 net_id
   u8  kind        # 0 hero, 1 creep, 2 structure, 3 neutral
   u8  team
@@ -142,19 +142,42 @@ count × 22 bytes:
   i8  facing      # angle / 1.40625°  (-128..127)
   u16 gold        # 非英雄填 0
   u8  cd0..cd3    # 剩余冷却 / 0.1s，255 = >=25.5s
+  u8  data_id     # hero: roster 下标
+                  # creep: 0 melee, 1 ranged, 2 siege
+                  # structure: tier (0 outer, 1 inner, 2 heartspire)
+                  # neutral: 0 small, 1 big
+  u16 max_mana    # 英雄最大法力；非英雄填 0
 ```
 
-约 22B × 70 实体 ≈ 1.5KB/帧，20Hz ≈ 30KB/s/客户端。MVP 够用。
+约 25B × 70 实体 ≈ 1.75KB/帧，20Hz ≈ 35KB/s/客户端。MVP 够用。
 客户端用最近两个快照做 **100ms 延迟插值**；`hp/mana/level/flags` 直接取最新值。
+`data_id` 是客户端恢复模型/兵种/建筑层级的唯一依据；英雄下标越界时客户端才降级使用
+net_id 顺序，并打印 warning。
+
+### CAST / ITEM 的 aim 编码（固定第 5 节语义）
+
+命令字段本身不变（`u8 slot, u8 aim, i16 x, i16 y, u16 target`），其中：
+
+| aim | 含义 | x / y / target |
+|---|---|---|
+| `AIM_NONE=0` | 无指向，自动选择 | x = y = target = 0 |
+| `AIM_POINT=1` | 世界坐标点 | x, y = px / 4；target = 0 |
+| `AIM_DIR=2` | **单位方向向量**（不是世界点） | x, y = dir × 1000；target = 0 |
+| `AIM_TARGET=3` | 指定目标 | target = target_net_id；x, y 忽略（建议 0） |
+
+所有值均为 little endian。客户端打包 `AIM_DIR` 前必须归一化方向；服务端按单位向量解释。
 
 ### 可靠事件（ENet reliable）
-MVP 至少实现：
 
-| 事件 | 内容 |
-|---|---|
-| `MATCH_START` | `tick`, 双方 lineup（hero data 下标数组） |
-| `MATCH_OVER` | `winner`, `reason` |
-| `CAST_FX` | `net_id`, `slot`, `x`, `y`（客户端播特效，可选） |
+统一格式：`u8 event_type, u8 version = 1, payload`（little endian）。解码失败、事件类型不符
+或版本不是 1 时返回 `null`。
+
+| id | 事件 | payload |
+|---|---|---|
+| `0x10` | `MATCH_START` | `u32 tick, u8 dawn_count, u8 dusk_count, dawn_count × u8, dusk_count × u8`（各 u8 为 roster 下标） |
+| `0x11` | `MATCH_OVER` | `u8 winner, u8 reason_len, reason_len × u8`（UTF-8 reason） |
+| `0x12` | `CAST_FX` | `u16 net_id, u8 slot, i16 x, i16 y`（x, y = px / 4） |
+| `0x13` | `KILL` | `u16 killer_net_id, u16 victim_net_id`（0 = 无击杀者） |
 
 ---
 

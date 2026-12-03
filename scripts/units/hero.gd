@@ -371,23 +371,23 @@ func apply_command(cmd: Dictionary) -> void:
 
 
 ## Command aim -> the dictionaries cast()/use_item() already accept.
-## x/y are a world point (px/4 on the wire); AIM_DIR turns it into a direction from the hero.
+## AIM_POINT: x/y are a world point (px/4). AIM_DIR: x/y are a unit direction x1000.
 func _aim_from_command(cmd: Dictionary) -> Dictionary:
 	var aim := int(cmd.get("aim", NetCommands.AIM_NONE))
-	if aim == NetCommands.AIM_NONE:
-		return {}
-	var point := NetCommands.dequantize_pos(int(cmd.get("x", 0)), int(cmd.get("y", 0)))
-	if aim == NetCommands.AIM_TARGET:
-		var target = arena.by_net_id.get(int(cmd.get("target", 0)))
-		if target is Unit and valid(target):
-			return {"target": target}
-		return {}
-	if aim == NetCommands.AIM_DIR:
-		var dir := point - position
-		if dir.length() > 0.01:
-			return {"dir": dir.normalized()}
-		return {}
-	return {"point": point}
+	var x := int(cmd.get("x", 0))
+	var y := int(cmd.get("y", 0))
+	match aim:
+		NetCommands.AIM_POINT:
+			return {"point": NetCommands.dequantize_pos(x, y)}
+		NetCommands.AIM_DIR:
+			var dir := NetCommands.dir_vector(x, y)
+			return {"dir": dir} if dir != Vector2.ZERO else {}
+		NetCommands.AIM_TARGET:
+			var target = arena.by_net_id.get(int(cmd.get("target", 0)))
+			if target is Unit and valid(target):
+				return {"target": target}
+			return {}
+	return {}
 
 
 func _buy_catalog_index(index: int) -> void:
