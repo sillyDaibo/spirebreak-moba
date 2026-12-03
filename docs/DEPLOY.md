@@ -198,7 +198,7 @@ unit 的关键配置：
 
 ```ini
 WorkingDirectory=/opt/spirebreak
-ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -- --server --port=27015
+ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/serve.gd -- port=27015
 ConditionPathExists=/opt/spirebreak/tools/serve.gd
 Restart=always
 RestartSec=5
@@ -338,7 +338,7 @@ B 合入后重新 `tools/deploy.sh`，脚本检测到 `tools/serve.gd` 会自动
 ssh root@39.102.82.181 'journalctl -u spirebreak-server -n 100 --no-pager'
 ```
 
-常见原因：`tools/serve.gd` 解析错误、`--server` 参数尚未实现、端口被占。
+常见原因：`tools/serve.gd` 解析错误、`-s tools/serve.gd` 入口参数不一致、端口被占。
 修复后 `systemctl restart spirebreak-server`。
 
 ### 8.3 Godot 启动报 `GLIBC_... not found` 或 `cannot execute`

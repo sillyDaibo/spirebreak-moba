@@ -18,7 +18,7 @@ Environment=GODOT_SILENCE_ROOT_WARNING=1
 Environment=HOME=/opt/spirebreak
 Environment=XDG_DATA_HOME=/opt/spirebreak/.local/share
 Environment=XDG_CONFIG_HOME=/opt/spirebreak/.config
-ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -- --server --port=27015
+ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/serve.gd -- port=27015
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM
