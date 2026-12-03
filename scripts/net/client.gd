@@ -1,0 +1,590 @@
+class_name NetClient
+extends Node
+## Client half of the network MVP: ENet connection, lobby handshake, command uplink and
+## snapshot / event fan-out. See docs/net/NETWORK_PLAN.md sections 3-7.
+##
+## Transport is the same one workstream D validated in tools/load_test.gd: a private
+## SceneMultiplayer + ENetMultiplayerPeer, polled from _process(), with raw packets through
+## send_bytes() / peer_packet. SceneMultiplayer may prefix traffic with NETWORK_COMMAND_RAW
+## (0x03); incoming packets are stripped before the first byte is interpreted.
+##
+## The node has to outlive scene changes, so callers add it under /root (see ensure()).
+## It only forwards: it never simulates and never calls Arena._step().
+
+signal connected
+signal disconnected
+signal lobby_updated(lobby: Dictionary)
+signal match_started(data: Dictionary)
+signal match_over(data: Dictionary)
+signal snapshot(bytes: PackedByteArray)
+signal cast_fx(data: Dictionary)
+signal kill_event(killer: int, victim: int)
+signal rejected(code: int)
+signal logged(text: String)
+
+const DEFAULT_HOST := "127.0.0.1"
+const DEFAULT_PORT := 27015
+const LOBBY_VERSION := 1
+
+## Client -> server lobby opcodes (section 7.3).
+const MSG_HELLO := 0x20
+const MSG_PICK := 0x21
+const MSG_READY := 0x22
+const MSG_START := 0x23
+## Server -> client lobby opcodes.
+const MSG_WELCOME := 0x30
+const MSG_LOBBY := 0x31
+const MSG_REJECT := 0x32
+
+const INPUT_HZ := 20.0
+const NAME := "player"
+
+## The match scene loads a fresh NetClient-dependent Arena; keeping one static handle makes
+## the Hero guards (scripts/units/hero.gd) a one-line call without scene plumbing.
+static var instance: NetClient = null
+
+var api: SceneMultiplayer = null
+var peer: ENetMultiplayerPeer = null
+var host := DEFAULT_HOST
+var port := DEFAULT_PORT
+var connecting := false
+var online := false
+
+## Lobby identity, filled by WELCOME.
+var player_id := 0
+var slot := -1
+var is_host := false
+
+## Last LOBBY broadcast: {"players": [...], "by_slot": {...}}.
+var lobby := {}
+## Last decoded snapshot tick (the server runs 60Hz, snapshots 20Hz).
+var last_tick := 0
+## The match Arena once MatchLoader has created it.
+var arena: Arena = null
+var loader: NetMatchLoader = null
+
+var _seq := 0
+var _cmd_tick := 0
+var _last_input_ms := 0
+var _last_attack_sent := 0
+var _move_target := Vector2.INF
+var _was_moving := false
+var _closing := false
+
+## CLI / mock-server convenience: auto HELLO + PICK + READY (and START when host).
+var auto_play := false
+var auto_hero: StringName = &""
+var _auto_start_sent := false
+var _auto_start_at := 0
+
+## --net-test=1 input driver: exercises MOVE / ATTACK / CAST / BUY over the real wire.
+var test_mode := false
+var _test_t := -1.0
+var _test_phase := 0
+
+
+func _ready() -> void:
+	instance = self
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	loader = NetMatchLoader.new()
+	loader.client = self
+	add_child(loader)
+	var game := get_node_or_null("/root/Game")
+	if game != null:
+		var args: Dictionary = game.debug_args
+		test_mode = args.has("net-test") or args.has("--net-test")
+
+
+func _exit_tree() -> void:
+	if instance == self:
+		instance = null
+	disconnect_from()
+
+
+## Returns the persistent client, creating it under `root` (usually get_tree().root).
+static func ensure(root: Node) -> NetClient:
+	if instance != null and is_instance_valid(instance):
+		return instance
+	var c := NetClient.new()
+	c.name = "NetClient"
+	root.add_child(c)
+	return instance
+
+
+# ---------------- connection ----------------
+
+func connect_to(hostname := DEFAULT_HOST, port_number := DEFAULT_PORT) -> int:
+	disconnect_from()
+	host = hostname
+	port = port_number
+	api = MultiplayerAPI.create_default_interface() as SceneMultiplayer
+	peer = ENetMultiplayerPeer.new()
+	var err := peer.create_client(host, port)
+	if err != OK:
+		logged.emit("net: create_client(%s:%d) failed: %s" % [host, port, error_string(err)])
+		api = null
+		peer = null
+		disconnected.emit()
+		return err
+	api.multiplayer_peer = peer
+	api.set_root_path(^"/root")
+	api.connected_to_server.connect(_on_connected)
+	api.connection_failed.connect(_on_connection_failed)
+	api.server_disconnected.connect(_on_server_disconnected)
+	api.peer_packet.connect(_on_peer_packet)
+	connecting = true
+	_closing = false
+	logged.emit("net: connecting to %s:%d" % [host, port])
+	return OK
+
+
+func disconnect_from() -> void:
+	_closing = true
+	connecting = false
+	online = false
+	if api != null:
+		api.multiplayer_peer = null
+	if peer != null:
+		peer.close()
+	api = null
+	peer = null
+	lobby = {}
+	slot = -1
+	is_host = false
+	player_id = 0
+	arena = null
+	if loader != null and is_instance_valid(loader):
+		loader.reset()
+
+
+func _process(delta: float) -> void:
+	if test_mode and arena != null:
+		_run_test_input(delta)
+	if api == null:
+		return
+	api.poll()
+	if peer == null:
+		return
+	if online and peer.get_connection_status() == MultiplayerPeer.CONNECTION_DISCONNECTED \
+			and not _closing:
+		_on_server_disconnected()
+	if _auto_start_at > 0 and Time.get_ticks_msec() >= _auto_start_at:
+		_auto_start_at = 0
+		_auto_start_sent = true
+		send_start()
+	if online and arena != null:
+		_send_input()
+
+
+func _on_connected() -> void:
+	connecting = false
+	online = true
+	logged.emit("net: connected to %s:%d" % [host, port])
+	connected.emit()
+	if auto_play:
+		send_hello(NAME)
+		send_pick(roster_index_for(auto_hero))
+		send_ready(true)
+
+
+func _on_connection_failed() -> void:
+	connecting = false
+	online = false
+	if peer != null:
+		peer.close()
+	api = null
+	peer = null
+	logged.emit("net: connection failed")
+	disconnected.emit()
+
+
+func _on_server_disconnected() -> void:
+	if _closing:
+		return
+	var was := online
+	online = false
+	connecting = false
+	if peer != null:
+		peer.close()
+	api = null
+	peer = null
+	arena = null
+	logged.emit("net: server disconnected")
+	if was:
+		disconnected.emit()
+
+
+# ---------------- lobby uplink ----------------
+
+func send_hello(name := NAME) -> int:
+	var raw := name.to_utf8_buffer()
+	var n := mini(raw.size(), 255)
+	var b := PackedByteArray()
+	b.resize(2 + 1 + n)
+	b.encode_u8(0, MSG_HELLO)
+	b.encode_u8(1, LOBBY_VERSION)
+	b.encode_u8(2, n)
+	for i in n:
+		b.encode_u8(3 + i, raw[i])
+	return _send(b, true)
+
+
+func send_pick(roster_index: int) -> int:
+	var hero_index := roster_index
+	if hero_index < 0 and auto_hero != &"":
+		hero_index = roster_index_for(auto_hero)
+	if hero_index < 0:
+		hero_index = 255
+	var b := PackedByteArray()
+	b.resize(3)
+	b.encode_u8(0, MSG_PICK)
+	b.encode_u8(1, LOBBY_VERSION)
+	b.encode_u8(2, hero_index)
+	return _send(b, true)
+
+
+func send_ready(ready: bool) -> int:
+	var b := PackedByteArray()
+	b.resize(3)
+	b.encode_u8(0, MSG_READY)
+	b.encode_u8(1, LOBBY_VERSION)
+	b.encode_u8(2, 1 if ready else 0)
+	return _send(b, true)
+
+
+func send_start() -> int:
+	var b := PackedByteArray()
+	b.resize(2)
+	b.encode_u8(0, MSG_START)
+	b.encode_u8(1, LOBBY_VERSION)
+	return _send(b, true)
+
+
+# ---------------- lobby receive ----------------
+
+func _on_peer_packet(_peer_id: int, packet: PackedByteArray) -> void:
+	var off := 0
+	# SceneMultiplayer wraps raw payloads in NETWORK_COMMAND_RAW when it is the sender.
+	if packet.size() >= 2 and packet[0] == 0x03:
+		off = 1
+	if packet.size() <= off:
+		return
+	var type := packet.decode_u8(off)
+	match type:
+		NetProtocol.SNAPSHOT_MAGIC:
+			snapshot.emit(packet.slice(off))
+		NetProtocol.EVENT_MATCH_START:
+			var ms = NetProtocol.decode_match_start(packet.slice(off))
+			if ms != null:
+				_auto_start_at = 0
+				match_started.emit(ms)
+		NetProtocol.EVENT_MATCH_OVER:
+			var mo = NetProtocol.decode_match_over(packet.slice(off))
+			if mo != null:
+				match_over.emit(mo)
+		NetProtocol.EVENT_CAST_FX:
+			var cf = NetProtocol.decode_cast_fx(packet.slice(off))
+			if cf != null:
+				cast_fx.emit(cf)
+		NetProtocol.EVENT_KILL:
+			var ke = NetProtocol.decode_kill(packet.slice(off))
+			if ke != null:
+				kill_event.emit(int(ke["killer"]), int(ke["victim"]))
+		MSG_WELCOME:
+			_decode_welcome(packet, off)
+		MSG_LOBBY:
+			_decode_lobby(packet, off)
+		MSG_REJECT:
+			_decode_reject(packet, off)
+
+
+func _decode_welcome(packet: PackedByteArray, off: int) -> void:
+	if packet.size() < off + 5 or packet.decode_u8(off + 1) != LOBBY_VERSION:
+		return
+	player_id = packet.decode_u8(off + 2)
+	slot = packet.decode_u8(off + 3)
+	is_host = packet.decode_u8(off + 4) != 0
+	logged.emit("net: welcome player=%d slot=%d host=%s" % [player_id, slot, str(is_host)])
+
+
+func _decode_lobby(packet: PackedByteArray, off: int) -> void:
+	if packet.size() < off + 3 or packet.decode_u8(off + 1) != LOBBY_VERSION:
+		return
+	var count := packet.decode_u8(off + 2)
+	var pos := off + 3
+	var players: Array = []
+	var by_slot := {}
+	for i in count:
+		if pos + 6 > packet.size():
+			return
+		var e := {
+			"slot": packet.decode_u8(pos),
+			"team": packet.decode_u8(pos + 1),
+			"ready": packet.decode_u8(pos + 2) != 0,
+			"pick": packet.decode_u8(pos + 3),
+			"bot": packet.decode_u8(pos + 4) != 0,
+		}
+		var n := packet.decode_u8(pos + 5)
+		pos += 6
+		if pos + n > packet.size():
+			return
+		e["name"] = packet.slice(pos, pos + n).get_string_from_utf8()
+		pos += n
+		players.append(e)
+		by_slot[int(e["slot"])] = e
+	lobby = {"players": players, "by_slot": by_slot}
+	lobby_updated.emit(lobby)
+	if auto_play and is_host and not _auto_start_sent:
+		_auto_start_at = Time.get_ticks_msec() + 300
+
+
+func _decode_reject(packet: PackedByteArray, off: int) -> void:
+	if packet.size() < off + 3:
+		return
+	var code := packet.decode_u8(off + 2)
+	logged.emit("net: rejected code=%d" % code)
+	rejected.emit(code)
+
+
+## The roster index this client picked, as reported by the last LOBBY broadcast.
+func my_pick() -> int:
+	var me: Dictionary = lobby.get("by_slot", {}).get(slot, {})
+	if me.is_empty():
+		if slot >= 0 and not lobby.get("players", []).is_empty():
+			for e in lobby["players"]:
+				if int(e["slot"]) == slot:
+					me = e
+					break
+	return int(me.get("pick", -1))
+
+
+## Lobby entry for a slot, or {}.
+func player_at(slot_index: int) -> Dictionary:
+	return lobby.get("by_slot", {}).get(slot_index, {})
+
+
+func my_team() -> int:
+	return 0 if slot < 5 else 1
+
+
+# ---------------- game commands ----------------
+
+func _send_command(cmd: Dictionary) -> int:
+	cmd["seq"] = _seq
+	cmd["tick"] = _cmd_tick
+	_seq = (_seq + 1) & 0xFF
+	var packet := NetProtocol.encode_command(cmd)
+	if packet.is_empty():
+		return ERR_INVALID_PARAMETER
+	return _send(packet, false)
+
+
+func send_move(dir: Vector2) -> int:
+	var q := NetCommands.quantize_move(dir)
+	return _send_command({"type": NetCommands.MOVE, "dx": q.x, "dy": q.y})
+
+
+func send_attack(target_net_id: int) -> int:
+	return _send_command({"type": NetCommands.ATTACK, "target_net_id": target_net_id})
+
+
+func send_stop() -> int:
+	return _send_command({"type": NetCommands.STOP})
+
+
+func send_cast(slot_index: int, aim := {}) -> int:
+	var a := _encode_aim(aim)
+	return _send_command({"type": NetCommands.CAST, "slot": slot_index,
+			"aim": a["aim"], "x": a["x"], "y": a["y"], "target": a["target"]})
+
+
+func send_item(aim := {}) -> int:
+	var a := _encode_aim(aim)
+	return _send_command({"type": NetCommands.ITEM,
+			"aim": a["aim"], "x": a["x"], "y": a["y"], "target": a["target"]})
+
+
+func send_recall() -> int:
+	return _send_command({"type": NetCommands.RECALL})
+
+
+func send_heal() -> int:
+	return _send_command({"type": NetCommands.HEAL})
+
+
+func send_buy(catalog_index: int) -> int:
+	return _send_command({"type": NetCommands.BUY, "catalog_index": catalog_index})
+
+
+## Index of `item` in the catalog's basic + upgraded list, or -1.
+func catalog_index_of(item: ItemData) -> int:
+	var cfg := _config()
+	if cfg == null or cfg.item_catalog == null or item == null:
+		return -1
+	var items := cfg.item_catalog.all_items()
+	for i in items.size():
+		var it: ItemData = items[i]
+		if it == item or (it != null and it.id == item.id):
+			return i
+	return -1
+
+
+func send_buy_item(item: ItemData) -> bool:
+	var idx := catalog_index_of(item)
+	if idx < 0:
+		return false
+	return send_buy(idx) == OK
+
+
+func send_skill_up(slot_index: int) -> int:
+	return _send_command({"type": NetCommands.SKILL_UP, "slot": slot_index})
+
+
+## HUD aim ({"point"} / {"dir", "mag"} / {"target"}) -> protocol aim fields.
+func _encode_aim(aim: Dictionary) -> Dictionary:
+	var out := {"aim": NetCommands.AIM_NONE, "x": 0, "y": 0, "target": 0}
+	if aim.has("target"):
+		var target = aim["target"]
+		if target is Unit and is_instance_valid(target) and int(target.net_id) > 0:
+			out["aim"] = NetCommands.AIM_TARGET
+			out["target"] = int(target.net_id)
+			return out
+	if aim.has("point"):
+		var p := NetCommands.quantize_pos(aim["point"] as Vector2)
+		out["aim"] = NetCommands.AIM_POINT
+		out["x"] = p.x
+		out["y"] = p.y
+		return out
+	if aim.has("dir"):
+		var d := NetCommands.quantize_dir(aim["dir"] as Vector2)
+		if d != Vector2i.ZERO:
+			out["aim"] = NetCommands.AIM_DIR
+			out["x"] = d.x
+			out["y"] = d.y
+	return out
+
+
+## Click-to-move target recorded by Hero.command_move() in CLIENT mode.
+func set_move_target(point: Vector2) -> void:
+	_move_target = point
+
+
+func clear_move_target() -> void:
+	_move_target = Vector2.INF
+
+
+## A new attack click must reach the server even when the target net_id is unchanged.
+func note_attack_intent() -> void:
+	_last_attack_sent = 0
+
+
+# ---------------- per-frame input uplink ----------------
+
+func _send_input() -> void:
+	if get_tree() != null and get_tree().paused:
+		return
+	var now := Time.get_ticks_msec()
+	if now - _last_input_ms < int(1000.0 / INPUT_HZ):
+		return
+	_last_input_ms = now
+	if arena == null or arena.player == null:
+		return
+	_cmd_tick = last_tick
+
+	var p := arena.player
+	if not p.alive:
+		_was_moving = false
+		return
+
+	var dir := Input.get_vector("move_left", "move_right", "move_up", "move_down")
+	if dir.length_squared() < 0.01:
+		dir = arena.joy_vector
+	if dir.length_squared() < 0.01 and _move_target != Vector2.INF:
+		var to := _move_target - p.position
+		if to.length() > 80.0:
+			dir = to.normalized()
+		else:
+			_move_target = Vector2.INF
+	if dir.length_squared() > 0.0001:
+		send_move(dir)
+		_was_moving = true
+	elif _was_moving:
+		send_stop()
+		_was_moving = false
+
+	# ATTACK is a one-shot intent: send it when the target changes (or after it clears).
+	var target := p.attack_target
+	if target != null and is_instance_valid(target) and int(target.net_id) > 0:
+		if int(target.net_id) != _last_attack_sent:
+			send_attack(int(target.net_id))
+			_last_attack_sent = int(target.net_id)
+	else:
+		_last_attack_sent = 0
+
+
+# ---------------- helpers ----------------
+
+func _send(packet: PackedByteArray, reliable: bool) -> int:
+	if api == null or peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
+		return ERR_UNCONFIGURED
+	var mode := MultiplayerPeer.TRANSFER_MODE_RELIABLE if reliable else MultiplayerPeer.TRANSFER_MODE_UNRELIABLE
+	return api.send_bytes(packet, 1, mode)
+
+
+func roster_index_for(hero_id: StringName) -> int:
+	var cfg := _config()
+	if cfg == null:
+		return -1
+	for i in cfg.roster.size():
+		var d: HeroData = cfg.roster[i]
+		if d != null and d.id == hero_id:
+			return i
+	return -1
+
+
+func _config() -> MatchConfig:
+	return load("res://data/match_config.tres") as MatchConfig
+
+
+## --net-test=1: drive the same Hero entry points a player would, so the mock server sees
+## real MOVE / ATTACK / CAST / BUY payloads. Test-only; never enabled by normal play.
+func _run_test_input(delta: float) -> void:
+	if arena == null or arena.player == null:
+		return
+	_test_t += delta
+	var p := arena.player
+	if _test_t >= 0.8 and _test_phase == 0:
+		_test_phase = 1
+		p.command_move(p.position + Vector2(300, 0))
+	elif _test_t >= 1.4 and _test_phase == 1:
+		_test_phase = 2
+		var enemy: Unit = null
+		for id in arena.by_net_id:
+			var u: Unit = arena.by_net_id[id]
+			if u is Hero and u.team != p.team:
+				enemy = u
+				break
+		if enemy != null:
+			p.command_attack(enemy)
+	elif _test_t >= 2.0 and _test_phase == 2:
+		_test_phase = 3
+		p.cast(0)
+	elif _test_t >= 2.6 and _test_phase == 3:
+		_test_phase = 4
+		var cfg := _config()
+		if cfg != null and cfg.item_catalog != null and not cfg.item_catalog.basic.is_empty():
+			send_buy_item(cfg.item_catalog.basic[0])
+	elif _test_t >= 3.2 and _test_phase == 4:
+		_test_phase = 5
+		p.start_recall()
+	elif _test_t >= 3.8 and _test_phase == 5:
+		_test_phase = 6
+		p.cast_heal()
+
+
+# ---------------- CLI convenience ----------------
+
+## Used by the title screen's --connect quick path.
+func auto_join(hero_id: StringName) -> void:
+	auto_play = true
+	auto_hero = hero_id

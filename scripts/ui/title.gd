@@ -13,6 +13,9 @@ var cam: Camera3D
 var heroes3d: Array[HeroModel] = []
 var hero_timers: Array[float] = []
 var crystals: Array[MeshInstance3D] = []
+var _cli_host := ""
+var _cli_port := 0
+var _cli_hero: StringName = &""
 
 
 func _ready() -> void:
@@ -34,6 +37,12 @@ func _ready() -> void:
 	play.add_theme_font_size_override("font_size", 38)
 	play.pressed.connect(_on_play)
 	root.add_child(play)
+	# net: entry point for the networked lobby.
+	var online := MatchHud.make_button("PLAY ONLINE", Color("2f7d9d"), 320.0)
+	online.custom_minimum_size = Vector2(320, 54)
+	online.add_theme_font_size_override("font_size", 26)
+	online.pressed.connect(_on_online)
+	root.add_child(online)
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 12)
 	root.add_child(row)
@@ -59,6 +68,51 @@ func _ready() -> void:
 	options_panel = OptionsMenu.new()
 	options_panel.visible = false
 	add_child(options_panel)
+	# net: `-- --connect=host:port --hero=kestrel --auto=1` skips the lobby UI.
+	_maybe_cli_connect()
+
+
+func _on_online() -> void:
+	Sfx.play("click", -4.0)
+	# net: the lobby lives on its own scene; NetClient itself is parented to /root.
+	var client := NetClient.ensure(get_tree().root)
+	client.auto_play = false
+	get_tree().call_deferred("change_scene_to_file", "res://scenes/net_lobby.tscn")
+
+
+func _maybe_cli_connect() -> void:
+	var game := get_node_or_null("/root/Game")
+	if game == null:
+		return
+	var target := _debug_arg(game, "connect")
+	if target == "":
+		return
+	var parts := target.split(":", true, 1)
+	var host := parts[0] if parts.size() > 0 and parts[0] != "" else NetClient.DEFAULT_HOST
+	var port := int(parts[1]) if parts.size() > 1 and parts[1].is_valid_int() else NetClient.DEFAULT_PORT
+	var hero := StringName(_debug_arg(game, "hero"))
+	print("net: CLI connect %s:%d hero=%s" % [host, port, str(hero)])
+	_cli_host = host
+	_cli_port = port
+	_cli_hero = hero
+	# The title is still being set up, so /root cannot take children yet.
+	call_deferred("_start_cli_connect")
+
+
+func _start_cli_connect() -> void:
+	var client := NetClient.ensure(get_tree().root)
+	client.auto_join(_cli_hero)
+	client.connect_to(_cli_host, _cli_port)
+
+
+## Godot 4.7 keeps the `--` prefix in OS.get_cmdline_user_args(); accept both spellings.
+static func _debug_arg(game, key: String) -> String:
+	var args: Dictionary = game.debug_args
+	if args.has(key):
+		return str(args[key])
+	if args.has("--" + key):
+		return str(args["--" + key])
+	return ""
 
 
 func _build_how() -> void:

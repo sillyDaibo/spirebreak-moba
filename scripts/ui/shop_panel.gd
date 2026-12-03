@@ -83,6 +83,16 @@ func _click() -> void:
 
 func _try_buy() -> void:
 	var p := arena.player
+	# net: CLIENT purchases go through the server; ownership arrives with snapshots.
+	if arena.mode == NetMode.Mode.CLIENT and NetClient.instance != null:
+		if NetClient.instance.send_buy_item(selected):
+			flash_msg = "Buying %s..." % selected.display_name
+			flash_ok = true
+		else:
+			flash_msg = "Cannot buy"
+			flash_ok = false
+		flash_t = 1.6
+		return
 	var why := Shop.block_reason(p, selected)
 	if why == "" and Shop.buy(p, selected):
 		flash_msg = "Bought %s!" % selected.display_name

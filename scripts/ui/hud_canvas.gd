@@ -849,6 +849,13 @@ func _buy_recommended() -> void:
 		toast("Return to base to buy", 1.4)
 		return
 	var it := rec_item
+	# net: CLIENT purchases are server-authoritative; send BUY instead of buying locally.
+	if arena.mode == NetMode.Mode.CLIENT and NetClient.instance != null:
+		if NetClient.instance.send_buy_item(it):
+			toast("Buying %s..." % it.display_name, 1.4)
+			rec_item = null
+			rec_hidden_id = &""
+		return
 	if Shop.buy(p, it):
 		toast("Bought %s" % it.display_name, 1.4)
 		rec_item = null
