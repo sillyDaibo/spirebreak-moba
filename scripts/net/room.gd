@@ -50,9 +50,16 @@ var impacts_sent := 0
 var cast_fx_sent := 0
 ## FX payload bytes (one copy; broadcast multiplies by the peer count).
 var fx_bytes := 0
+## Inventory sync: events and payload bytes for the bandwidth report.
+var inventory_sent := 0
+var inventory_bytes := 0
 
 var _cmds := {}
 var _finished := false
+## net_id -> Array[int] of catalog indices last broadcast.
+var _inv_sent := {}
+var _inv_t := 0.0
+var _inv_started := false
 
 
 func _ready() -> void:
@@ -85,13 +92,23 @@ func _ready() -> void:
 			[arena.heroes.size(), arena.structures.size(), Engine.physics_ticks_per_second])
 
 
-func _physics_process(_delta: float) -> void:
+func _physics_process(delta: float) -> void:
 	if arena == null or _finished:
 		return
 	_drain_commands()
+	# First tick is after MATCH_START, so the client already owns an Arena when INVENTORY lands.
+	if not _inv_started:
+		_inv_started = true
+		for h in arena.heroes:
+			_send_inventory(h, [])
+		_sync_inventory()
 	# Arena steps after this node (child order), so this snapshot is the previous tick's state.
 	if arena.net_tick % SNAPSHOT_EVERY == 0:
 		_send_snapshot()
+	_inv_t += delta
+	if _inv_t >= 0.5:
+		_inv_t = 0.0
+		_sync_inventory()
 	if arena.over:
 		_finish_match()
 
@@ -148,6 +165,62 @@ func _send_snapshot() -> void:
 	server.broadcast(bytes, UNRELIABLE)
 
 
+## INVENTORY: compare every hero's items with the last broadcast list. Runs at 2 Hz.
+func _sync_inventory() -> void:
+	for h in arena.heroes:
+		var indices := _catalog_indices(h)
+		var prev = _inv_sent.get(h.net_id, null)
+		if prev == null:
+			# First appearance: the contract wants one explicit empty list.
+			_send_inventory(h, [])
+			prev = []
+		if _same_indices(indices, prev):
+			continue
+		_send_inventory(h, indices)
+
+
+func _catalog_indices(h: Hero) -> Array:
+	var cat := arena.config.item_catalog
+	if cat == null:
+		return []
+	var catalog := cat.all_items()
+	var out: Array = []
+	for it in h.items:
+		if it == null:
+			continue
+		var idx := -1
+		for i in catalog.size():
+			var cand: ItemData = catalog[i]
+			if cand == it or (cand != null and it != null and cand.id == it.id):
+				idx = i
+				break
+		if idx < 0:
+			push_warning("net: item '%s' missing from catalog for hero %d, skipped" %
+					[String(it.id), h.net_id])
+			continue
+		out.append(idx)
+	return out
+
+
+func _send_inventory(h: Hero, indices: Array) -> void:
+	if server == null:
+		return
+	var bytes := NetProtocol.encode_inventory(h.net_id, indices)
+	inventory_sent += 1
+	inventory_bytes += bytes.size()
+	_inv_sent[h.net_id] = indices.duplicate()
+	server.broadcast(bytes, RELIABLE)
+
+
+static func _same_indices(a: Array, b: Array) -> bool:
+	if a.size() != b.size():
+		return false
+	for i in a.size():
+		if int(a[i]) != int(b[i]):
+			return false
+	return true
+
+
 func _note_death(u: Unit, killer: Unit) -> void:
 	if not (u is Hero) or _finished:
 		return
@@ -165,9 +238,9 @@ func _finish_match() -> void:
 	_finished = true
 	if server != null:
 		server.broadcast(NetProtocol.encode_match_over(arena.winner, arena.end_reason), RELIABLE)
-	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d casts=%d shots=%d cast_fx=%d impacts=%d fx_bytes=%d dbg=%s" %
+	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d casts=%d shots=%d cast_fx=%d impacts=%d fx_bytes=%d inventory=%d inv_bytes=%d dbg=%s" %
 			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, kills_sent, casts_sent,
-			shots_sent, cast_fx_sent, impacts_sent, fx_bytes, str(arena.dbg)])
+			shots_sent, cast_fx_sent, impacts_sent, fx_bytes, inventory_sent, inventory_bytes, str(arena.dbg)])
 	finished.emit(arena.winner, arena.end_reason)
 
 
