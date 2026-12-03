@@ -99,6 +99,13 @@ var test_mode := false
 var _test_t := -1.0
 var _test_phase := 0
 
+## --fx-debug=1: print FX receipt counters every 5 seconds. Off by default (no output).
+var fx_debug := false
+var _fx_shots := 0
+var _fx_casts := 0
+var _fx_impacts := 0
+var _fx_dbg_t := 0.0
+
 
 func _ready() -> void:
 	instance = self
@@ -110,6 +117,7 @@ func _ready() -> void:
 	if game != null:
 		var args: Dictionary = game.debug_args
 		test_mode = args.has("net-test") or args.has("--net-test")
+		fx_debug = _debug_flag(args, "fx-debug")
 
 
 func _exit_tree() -> void:
@@ -249,6 +257,11 @@ func _teardown() -> void:
 
 
 func _process(delta: float) -> void:
+	if fx_debug:
+		_fx_dbg_t += delta
+		if _fx_dbg_t >= 5.0:
+			_fx_dbg_t = 0.0
+			_print_fx_debug()
 	if test_mode and arena != null:
 		_run_test_input(delta)
 	if api == null:
@@ -378,14 +391,20 @@ func _on_peer_packet(_peer_id: int, packet: PackedByteArray) -> void:
 		NetProtocol.EVENT_CAST_FX:
 			var cf = NetProtocol.decode_cast_fx(packet.slice(off))
 			if cf != null:
+				if fx_debug:
+					_fx_casts += 1
 				cast_fx.emit(cf)
 		NetProtocol.EVENT_SHOT:
 			var sf = NetProtocol.decode_shot(packet.slice(off))
 			if sf != null:
+				if fx_debug:
+					_fx_shots += 1
 				shot_fx.emit(sf)
 		NetProtocol.EVENT_IMPACT:
 			var imf = NetProtocol.decode_impact(packet.slice(off))
 			if imf != null:
+				if fx_debug:
+					_fx_impacts += 1
 				impact_fx.emit(imf)
 		NetProtocol.EVENT_KILL:
 			var ke = NetProtocol.decode_kill(packet.slice(off))
@@ -626,6 +645,23 @@ func _send_input() -> void:
 
 
 # ---------------- helpers ----------------
+
+## One-line FX receipt counters for remote visibility checks (--fx-debug=1).
+func _print_fx_debug() -> void:
+	var live := 0
+	if arena != null and is_instance_valid(arena):
+		live = arena.fx_nodes.size()
+	print("FXDBG shots=%d casts=%d impacts=%d live_fx=%d" % [_fx_shots, _fx_casts, _fx_impacts, live])
+
+
+## Command-line flag, accepting both `fx-debug` and `--fx-debug` spellings.
+static func _debug_flag(args: Dictionary, key: String) -> bool:
+	for k in [key, "--" + key]:
+		if args.has(k):
+			var v := str(args[k]).to_lower()
+			return not (v == "0" or v == "false" or v == "off")
+	return false
+
 
 func _send(packet: PackedByteArray, reliable: bool) -> int:
 	if api == null or peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
