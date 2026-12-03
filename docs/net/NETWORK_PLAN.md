@@ -16,10 +16,10 @@
 - 空位自动用 `BotBrain` 补齐。
 - 客户端有插值，操作可用（允许 ~100ms 延迟）。
 - 打完能回大厅/重开。
+- 比赛中掉线后 30 秒内可用 session token 回到原局（见 7.6）。
 
 ### MVP 明确不做
 - 账号、匹配、排行榜、数据库
-- 断线重连
 - 客户端预测 / 回滚（仅本地英雄移动预测，见 6.0；技能、伤害和回滚不做）
 - Delta 压缩、兴趣管理、视野裁剪
 - 观战、回放、反作弊系统（只依赖服务端权威）
@@ -233,14 +233,17 @@ Client → Server：
 | 0x21 | PICK | `u8 roster_index`（255 = 随机） |
 | 0x22 | READY | `u8 ready` |
 | 0x23 | START | 无（仅房主） |
+| 0x24 | RESUME | `u32 token`（见 7.6） |
 
 Server → Client：
 
 | type | 名称 | payload |
 |---|---|---|
-| 0x30 | WELCOME | `u8 player_id, u8 slot, u8 is_host` |
+| 0x30 | WELCOME | `u8 player_id, u8 slot, u8 is_host, u32 token` |
 | 0x31 | LOBBY | `u8 count`，每项 `u8 slot, u8 team, u8 ready, u8 pick, u8 is_bot, u8 name_len, name` |
 | 0x32 | REJECT | `u8 code`（1 满员 / 2 版本不符 / 3 非房主 / 4 比赛进行中） |
+| 0x34 | RESUME_OK | `u8 slot, u8 team, u32 token` |
+| 0x35 | RESUME_FAIL | `u8 code`（1 unknown / 2 expired） |
 | 0x10 | MATCH_START | 见第 6 节（A 已实现） |
 | 0x11 | MATCH_OVER | 见第 6 节（A 已实现） |
 
@@ -252,8 +255,30 @@ Server → Client：
 
 ### 7.5 不做
 
-- 登录、房间列表、观战、断线重连。
-- 中途加入（MVP 只允许在大厅阶段加入）。
+- 登录、房间列表、观战。
+- 中途加入（MVP 只允许在大厅阶段加入；比赛中只有持有 token 的 RESUME）。
+
+### 7.6 比赛中断线重连
+
+- 每个连接在 `HELLO` 时由服务端分配一个 **非零 u32 session token**，通过 `WELCOME` 下发。
+  token 在该连接生命周期内稳定（跨多局有效），断线后由 `RESUME` 使用。
+- `PLAYING` 中 peer 断开：
+  - slot 保留，`peer = 0`，记录 `disconnected_at`；
+  - 英雄交给 `BotBrain` 代打，快照和事件继续广播；
+  - 服务端保留 `token -> slot` 映射 `grace` 秒（默认 30，`serve.gd grace=N` 可配）。
+- 客户端在 grace 内用 `RESUME(token)`：
+  - token 有效且 `now - disconnected_at <= grace` → 服务端重绑 peer、`RESUME_OK(slot, team, token)`，
+    取消 bot，英雄恢复 `is_player=true / autopilot=false`，清空 AI 的移动/攻击意图；
+  - 同一 token 的重连若早于服务端处理旧 peer 的断开，新 peer 直接接管 slot，旧连接被断开；
+  - token 未知 → `RESUME_FAIL 1`；
+  - 超过 grace（或比赛已结束）→ `RESUME_FAIL 2`，token 失效。
+- grace 超时后该 slot 不再接受重连，英雄保持 bot 直到本局结束；下一局回到大厅后再按普通连接分配。
+- 大厅（`LOBBY` / `POST_MATCH`）阶段断线仍立即释放 slot，不需要 token。
+- 比赛中的新 peer 先进入 `resume-wait`：收到 `RESUME` 才绑定；收到其他消息或 1 秒内无
+  `RESUME` 则按普通新玩家处理，回 `REJECT 4` 并断开（保持原有大厅拒绝语义）。
+- 客户端断线时**不销毁 Arena**，显示 `Reconnecting... (Ns)` 覆盖层，每秒重试一次；
+  30 秒或收到 `RESUME_FAIL` 后放弃，清空匹配状态并回大厅提示原因。
+- 重连期间暂停发送游戏命令；`RESUME_OK` 后重置本地预测位置，避免用断线前的位置做校正。
 
 ---
 

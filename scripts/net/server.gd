@@ -22,15 +22,25 @@ const MSG_HELLO := 0x20
 const MSG_PICK := 0x21
 const MSG_READY := 0x22
 const MSG_START := 0x23
+const MSG_RESUME := 0x24
 
 const MSG_WELCOME := 0x30
 const MSG_LOBBY := 0x31
 const MSG_REJECT := 0x32
+const MSG_RESUME_OK := 0x34
+const MSG_RESUME_FAIL := 0x35
 
 const REJECT_FULL := 1
 const REJECT_VERSION := 2
 const REJECT_NOT_HOST := 3
 const REJECT_RUNNING := 4
+
+const RESUME_FAIL_UNKNOWN := 1
+const RESUME_FAIL_EXPIRED := 2
+
+## How long a peer that connected during PLAYING may take to send RESUME before it is
+## treated as an ordinary (rejected) newcomer.
+const RESUME_WAIT_MS := 1000
 
 const RAW_PREFIX := 0x03
 
@@ -42,6 +52,8 @@ var port := 27015
 var server_name := "Spirebreak"
 ## Debug fast-forward passed to the Arena (1 = real time).
 var sim_substeps := 1
+## Seconds a disconnected player may RESUME its slot during PLAYING (0 = no reconnect).
+var reconnect_grace := 30.0
 ## Test-only artificial link latency in ms (default 0). Incoming peer packets and outgoing
 ## sends are both held this long, which makes the server look like a real remote host.
 var latency_ms := 0
@@ -49,11 +61,28 @@ var _in_delay: Array = []
 var _out_delay: Array = []
 
 var state := State.LOBBY
-## One entry per slot: peer (0 = empty/bot), name, pick (-1/255 = auto), ready.
+## One entry per slot: peer (0 = empty/bot), name, pick (-1/255 = auto), ready, token and
+## the disconnect timestamp used by the reconnect grace window.
 var slots: Array = []
 ## peer_id -> slot. Only connected, accepted peers.
 var peers := {}
+## Connected during PLAYING but not yet bound to a slot (waiting for RESUME).
+var _resume_peers := {}
+## peer_id -> unix ms after which the waiting peer is rejected as a normal newcomer.
+var _resume_wait_at := {}
+## u32 session token -> slot. Allocated on HELLO and valid for the connection lifetime.
+var tokens := {}
+## Tokens whose grace window ended (or whose match finished) so a late RESUME gets "expired"
+## instead of "unknown".
+var expired_tokens := {}
 var room: NetRoom = null
+
+## Reconnect telemetry (also asserted by tools/test_reconnect_match.gd).
+var resume_ok := 0
+var resume_fail := 0
+var grace_expired := 0
+## Human-readable milestones: "resume slot=3 peer=..." / "grace expired slot=3".
+var resume_events: Array[String] = []
 
 var config: MatchConfig
 var roster: Array = []
@@ -82,7 +111,8 @@ func _ready() -> void:
 	config = load("res://data/match_config.tres")
 	roster = config.roster if config != null else []
 	for i in MAX_SLOTS:
-		slots.append({"peer": 0, "name": "", "pick": 255, "ready": false})
+		slots.append({"peer": 0, "name": "", "pick": 255, "ready": false,
+				"token": 0, "disconnected_at": 0})
 	_setup_transport()
 
 
@@ -117,6 +147,13 @@ func _process(delta: float) -> void:
 			if now >= int(_kick_at[id]):
 				_kick_at.erase(id)
 				_kick(int(id))
+	if not _resume_wait_at.is_empty():
+		var now2 := Time.get_ticks_msec()
+		for id in _resume_wait_at.keys():
+			if now2 >= int(_resume_wait_at[id]):
+				_resume_wait_at.erase(id)
+				_reject_resume_wait(int(id))
+	_check_grace()
 	if state == State.POST_MATCH:
 		_post_timer -= delta
 		if _post_timer <= 0.0:
@@ -139,10 +176,11 @@ func shutdown() -> void:
 
 func _on_peer_connected(id: int) -> void:
 	if state == State.PLAYING:
-		# Only a running match rejects new peers; the 5s post-match window accepts them into
-		# the next lobby (they are held until the room finishes and LOBBY is re-broadcast).
-		_send_raw(id, _reject_packet(REJECT_RUNNING), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
-		_kick_deferred(id)
+		# A peer connecting mid-match is either a resuming player (RESUME arrives immediately)
+		# or an ordinary newcomer that must still get REJECT 4. Wait briefly for RESUME.
+		_resume_peers[id] = true
+		_resume_wait_at[id] = Time.get_ticks_msec() + RESUME_WAIT_MS
+		print("SERVER resume-wait peer=%d state=PLAYING" % id)
 		return
 	var slot := _free_slot()
 	if slot < 0:
@@ -163,6 +201,8 @@ func _claim_slot(slot: int, id: int) -> void:
 	slots[slot]["name"] = "Player %d" % (slot + 1)
 	slots[slot]["pick"] = 255
 	slots[slot]["ready"] = false
+	slots[slot]["token"] = 0
+	slots[slot]["disconnected_at"] = 0
 	peers[id] = slot
 	clients_ever += 1
 
@@ -171,17 +211,25 @@ func _on_peer_disconnected(id: int) -> void:
 	_kick_at.erase(id)
 	_pending_welcome.erase(id)
 	_welcomed.erase(id)
+	if _resume_peers.has(id):
+		_resume_peers.erase(id)
+		_resume_wait_at.erase(id)
+		print("SERVER resume-wait peer=%d left" % id)
+		return
 	if not peers.has(id):
 		return
 	var slot := int(peers[id])
 	peers.erase(id)
 	print("SERVER leave peer=%d slot=%d (%d online) state=%s" % [id, slot, peers.size(), state_name()])
 	if state == State.PLAYING:
-		# Keep the slot reserved for the match, but let a bot drive the hero now.
+		# Keep the slot + token for the grace window; a bot drives the hero meanwhile.
 		slots[slot]["peer"] = 0
 		slots[slot]["ready"] = false
+		slots[slot]["disconnected_at"] = Time.get_ticks_msec()
 		if room != null:
 			room.release_slot(slot)
+		if reconnect_grace <= 0.0:
+			_expire_slot(slot)
 	else:
 		# Lobby or post-match: the slot is free for the next connection immediately.
 		_clear_slot(slot)
@@ -206,10 +254,65 @@ func _free_slot() -> int:
 
 
 func _clear_slot(slot: int) -> void:
+	_forget_token(slot)
 	slots[slot]["peer"] = 0
 	slots[slot]["name"] = ""
 	slots[slot]["pick"] = 255
 	slots[slot]["ready"] = false
+	slots[slot]["disconnected_at"] = 0
+
+
+func _forget_token(slot: int) -> void:
+	var token := int(slots[slot]["token"])
+	if token != 0:
+		tokens.erase(token)
+	slots[slot]["token"] = 0
+
+
+## Moves the slot's token into the expired set: a later RESUME gets RESUME_FAIL 2, never a
+## stale success, while a plain unknown token still gets RESUME_FAIL 1.
+func _expire_token(slot: int) -> void:
+	var token := int(slots[slot]["token"])
+	if token != 0:
+		tokens.erase(token)
+		expired_tokens[token] = true
+		if expired_tokens.size() > 256:
+			expired_tokens.clear()
+	slots[slot]["token"] = 0
+
+
+## Allocates a fresh nonzero u32 session token that no other slot currently owns.
+func _new_token() -> int:
+	for i in 128:
+		var t := randi() & 0xFFFFFFFF
+		if t != 0 and not tokens.has(t):
+			return t
+	return int(Time.get_ticks_usec()) & 0xFFFFFFFF
+
+
+# ---------------- reconnect grace ----------------
+
+func _check_grace() -> void:
+	if state != State.PLAYING:
+		return
+	var now := Time.get_ticks_msec()
+	var grace_ms := int(reconnect_grace * 1000.0)
+	for slot in MAX_SLOTS:
+		var at := int(slots[slot]["disconnected_at"])
+		if at > 0 and now - at >= grace_ms:
+			_expire_slot(slot)
+
+
+## Grace over: the slot can no longer be resumed this match, but the bot keeps playing.
+func _expire_slot(slot: int) -> void:
+	if int(slots[slot]["disconnected_at"]) <= 0 and int(slots[slot]["token"]) == 0:
+		return
+	_expire_token(slot)
+	slots[slot]["disconnected_at"] = 0
+	grace_expired += 1
+	var line := "grace expired slot=%d" % slot
+	resume_events.append(line)
+	print("SERVER " + line)
 
 
 func _human_count() -> int:
@@ -223,7 +326,9 @@ func _human_count() -> int:
 # ---------------- packet dispatch ----------------
 
 func _on_peer_packet(id: int, packet: PackedByteArray) -> void:
-	if packet.is_empty() or not peers.has(id):
+	if packet.is_empty():
+		return
+	if not peers.has(id) and not _resume_peers.has(id):
 		return
 	if latency_ms > 0:
 		_in_delay.append({"at": Time.get_ticks_msec() + latency_ms, "id": id, "packet": packet})
@@ -260,7 +365,7 @@ func _dispatch(id: int, bytes: PackedByteArray) -> void:
 	if type == RAW_PREFIX and _looks_like_payload(bytes.slice(1)):
 		_dispatch(id, bytes.slice(1))
 		return
-	if type >= 0x20 and type <= 0x23:
+	if type >= 0x20 and type <= 0x24:
 		_handle_lobby(id, bytes)
 	elif type >= 1 and type <= 9:
 		_handle_commands(id, bytes)
@@ -272,7 +377,7 @@ func _looks_like_payload(bytes: PackedByteArray) -> bool:
 	if bytes.is_empty():
 		return false
 	var t := bytes.decode_u8(0)
-	if t >= 0x20 and t <= 0x23:
+	if t >= 0x20 and t <= 0x24:
 		return bytes.size() >= 2
 	if t >= 1 and t <= 9:
 		return _commands_fit(bytes)
@@ -309,6 +414,13 @@ func _handle_lobby(id: int, bytes: PackedByteArray) -> void:
 	if bytes.decode_u8(1) != NetProtocol.EVENT_VERSION:
 		_send(id, _reject_packet(REJECT_VERSION), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
 		return
+	if type == MSG_RESUME:
+		_handle_resume(id, bytes)
+		return
+	if _resume_peers.has(id):
+		# A mid-match connection that did not ask to resume is an ordinary newcomer.
+		_reject_resume_wait(id)
+		return
 	var slot := int(peers.get(id, -1))
 	if slot < 0:
 		return
@@ -331,9 +443,88 @@ func _handle_hello(slot: int, bytes: PackedByteArray) -> void:
 	name = _sanitize_name(name)
 	if name != "":
 		slots[slot]["name"] = name
-	print("SERVER hello slot=%d name=\"%s\"" % [slot, slots[slot]["name"]])
+	if int(slots[slot]["token"]) == 0:
+		var token := _new_token()
+		slots[slot]["token"] = token
+		tokens[token] = slot
+	print("SERVER hello slot=%d name=\"%s\" token=%08x" %
+			[slot, slots[slot]["name"], int(slots[slot]["token"])])
 	_welcome(slot)
 	_broadcast_lobby()
+
+
+## A mid-match peer that never sent RESUME (or sent something else first) behaves exactly
+## like a newcomer: REJECT 4 and drop after the reply has had time to flush.
+func _reject_resume_wait(id: int) -> void:
+	if _resume_peers.has(id):
+		_resume_peers.erase(id)
+		_resume_wait_at.erase(id)
+	_send_raw(id, _reject_packet(REJECT_RUNNING), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+	_kick_deferred(id)
+	print("SERVER reject peer=%d code=%d (playing)" % [id, REJECT_RUNNING])
+
+
+func _handle_resume(peer_id: int, bytes: PackedByteArray) -> void:
+	var decoded = NetProtocol.decode_resume(bytes)
+	if decoded == null:
+		_send_resume_fail(peer_id, RESUME_FAIL_UNKNOWN)
+		_kick_deferred(peer_id)
+		return
+	var token := int(decoded["token"])
+	var slot := int(tokens.get(token, -1))
+	var fail := 0
+	if token == 0:
+		fail = RESUME_FAIL_UNKNOWN
+	elif slot < 0:
+		fail = RESUME_FAIL_EXPIRED if expired_tokens.has(token) else RESUME_FAIL_UNKNOWN
+	elif int(slots[slot]["token"]) != token:
+		fail = RESUME_FAIL_UNKNOWN
+	elif state != State.PLAYING:
+		fail = RESUME_FAIL_EXPIRED
+	elif int(slots[slot]["peer"]) != 0:
+		# The same token reconnected before the server processed the old peer's disconnect:
+		# the new peer takes the slot over and the stale connection is dropped.
+		var old_peer := int(slots[slot]["peer"])
+		if old_peer == peer_id:
+			fail = RESUME_FAIL_UNKNOWN
+		else:
+			peers.erase(old_peer)
+			_welcomed.erase(old_peer)
+			_kick_at[old_peer] = Time.get_ticks_msec() + 50
+	elif int(slots[slot]["disconnected_at"]) <= 0 \
+			or Time.get_ticks_msec() - int(slots[slot]["disconnected_at"]) > int(reconnect_grace * 1000.0):
+		fail = RESUME_FAIL_EXPIRED
+	if fail != 0:
+		resume_fail += 1
+		_send_resume_fail(peer_id, fail)
+		_kick_deferred(peer_id)
+		print("SERVER resume fail peer=%d token=%08x code=%d" % [peer_id, token, fail])
+		if fail == RESUME_FAIL_EXPIRED and slot >= 0:
+			_expire_slot(slot)
+		return
+	_resume_peers.erase(peer_id)
+	_resume_wait_at.erase(peer_id)
+	peers[peer_id] = slot
+	slots[slot]["peer"] = peer_id
+	slots[slot]["disconnected_at"] = 0
+	_welcomed[peer_id] = true
+	if room != null:
+		room.resume_slot(slot)
+	resume_ok += 1
+	var line := "resume slot=%d peer=%d token=%08x" % [slot, peer_id, token]
+	resume_events.append(line)
+	if resume_events.size() > 256:
+		resume_events.pop_front()
+	print("SERVER " + line)
+	_send_raw(peer_id, NetProtocol.encode_resume_ok(slot, _team_of(slot), token),
+			MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+	# Reliable UI state the resumed client may have missed while it was away.
+	if room != null:
+		room.resend_inventory(slot)
+
+
+func _send_resume_fail(peer_id: int, code: int) -> void:
+	_send_raw(peer_id, NetProtocol.encode_resume_fail(code), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
 
 
 ## Sends WELCOME once per connection, and only while in LOBBY (post-match joins are deferred).
@@ -518,6 +709,12 @@ func _on_room_finished(winner: int, reason: String) -> void:
 		return
 	state = State.POST_MATCH
 	_post_timer = POST_MATCH_DELAY
+	# A slot that is still disconnected when the match ends can no longer resume: the Arena
+	# is gone. Invalidate its token so a late RESUME gets RESUME_FAIL 2 instead of a stale OK.
+	for slot in MAX_SLOTS:
+		if int(slots[slot]["peer"]) == 0:
+			_expire_token(slot)
+			slots[slot]["disconnected_at"] = 0
 	# The 5s window is effectively the next lobby: clear the finished match's picks/readies so
 	# any peer that connects now can take a free slot and join immediately.
 	_reset_lobby_slots()
@@ -591,14 +788,7 @@ func _send_now(peer_id: int, bytes: PackedByteArray, mode: int) -> void:
 
 
 func _welcome_packet(slot: int) -> PackedByteArray:
-	var b := PackedByteArray()
-	b.resize(5)
-	b.encode_u8(0, MSG_WELCOME)
-	b.encode_u8(1, NetProtocol.EVENT_VERSION)
-	b.encode_u8(2, slot)
-	b.encode_u8(3, slot)
-	b.encode_u8(4, 1 if slot == 0 else 0)
-	return b
+	return NetProtocol.encode_welcome(slot, slot, slot == 0, int(slots[slot]["token"]))
 
 
 func _reject_packet(code: int) -> PackedByteArray:
@@ -707,4 +897,7 @@ func stats() -> Dictionary:
 		"packets_sent": packets_sent,
 		"send_errors": send_errors,
 		"matches": matches_played,
+		"resume_ok": resume_ok,
+		"resume_fail": resume_fail,
+		"grace_expired": grace_expired,
 	}

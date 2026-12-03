@@ -24,6 +24,10 @@ signal inventory_updated(net_id: int, indices: Array)
 signal kill_event(killer: int, victim: int)
 signal rejected(code: int)
 signal logged(text: String)
+## A RESUME succeeded (slot is restored, snapshots continue on the new peer).
+signal resumed(slot: int)
+## Reconnect gave up (code 1 unknown / 2 expired / 3 client timeout).
+signal resume_failed(code: int)
 
 const DEFAULT_HOST := "127.0.0.1"
 const DEFAULT_PORT := 27015
@@ -34,15 +38,27 @@ const MSG_HELLO := 0x20
 const MSG_PICK := 0x21
 const MSG_READY := 0x22
 const MSG_START := 0x23
+const MSG_RESUME := 0x24
 ## Server -> client lobby opcodes.
 const MSG_WELCOME := 0x30
 const MSG_LOBBY := 0x31
 const MSG_REJECT := 0x32
+const MSG_RESUME_OK := 0x34
+const MSG_RESUME_FAIL := 0x35
+
+const RESUME_FAIL_UNKNOWN := 1
+const RESUME_FAIL_EXPIRED := 2
+const RESUME_FAIL_TIMEOUT := 3
 
 const INPUT_HZ := 20.0
 const NAME := "player"
 ## ENet retries a silent UDP connect indefinitely; fail it ourselves so the UI can retry.
 const CONNECT_TIMEOUT_MS := 5000
+## Mid-match reconnect: retry this often, and give up after this long (server grace is 30s).
+const RECONNECT_RETRY_MS := 1000
+const RECONNECT_GRACE_MS := 30000
+## A connected resume link that never answers RESUME_OK/FAIL is dropped and retried.
+const RESUME_REPLY_TIMEOUT_MS := 5000
 
 ## The match scene loads a fresh NetClient-dependent Arena; keeping one static handle makes
 ## the Hero guards (scripts/units/hero.gd) a one-line call without scene plumbing.
@@ -59,6 +75,23 @@ var online := false
 var player_id := 0
 var slot := -1
 var is_host := false
+## u32 session token from WELCOME; required to RESUME after a mid-match disconnect.
+var resume_token := 0
+
+## Mid-match reconnect loop. While true the Arena stays alive, input is suspended and the HUD
+## draws a countdown; the client reconnects and sends RESUME on its own.
+var reconnecting := false
+var reconnect_retry_ms := RECONNECT_RETRY_MS
+var reconnect_grace_ms := RECONNECT_GRACE_MS
+## Last RESUME_FAIL code, for the lobby/title prompt (0 = none).
+var resume_fail_code := 0
+var _reconnect_until_ms := 0
+var _next_retry_ms := 0
+var _awaiting_resume := false
+var _resume_sent_ms := 0
+var _pending_reconnect := false
+## RESUME_FAIL arrives inside api.poll(); teardown + scene change are deferred to _process().
+var _pending_resume_fail := -1
 
 ## Last LOBBY broadcast: {"players": [...], "by_slot": {...}}.
 var lobby := {}
@@ -155,8 +188,34 @@ func connect_to(hostname := DEFAULT_HOST, port_number := DEFAULT_PORT) -> int:
 	_pending_host = hostname
 	_pending_port = port_number
 	_closing = true
+	reconnecting = false
+	_pending_reconnect = false
+	_awaiting_resume = false
+	resume_fail_code = 0
 	_request_teardown("reconnect", false)
 	return OK
+
+
+## Re-opens the transport with the current identity and sends RESUME(token). The Arena, slot
+## and token are kept: this is the mid-match reconnect path, not a fresh join.
+func connect_resume(token := -1) -> int:
+	if token > 0:
+		resume_token = token
+	if resume_token == 0:
+		return ERR_UNCONFIGURED
+	if not reconnecting:
+		reconnecting = true
+		_reconnect_until_ms = Time.get_ticks_msec() + reconnect_grace_ms
+	_closing = false
+	_awaiting_resume = false
+	online = false
+	connecting = false
+	_drop_transport()
+	_next_retry_ms = Time.get_ticks_msec() + reconnect_retry_ms
+	var err := _open_connection(host, port)
+	if err != OK:
+		_fail_resume(RESUME_FAIL_TIMEOUT, "connect failed")
+	return err
 
 
 func _open_connection(hostname: String, port_number: int) -> int:
@@ -236,6 +295,24 @@ func _flush_teardown() -> void:
 
 ## The only place that releases api/peer. RefCounted handles the rest; never free().
 func _teardown() -> void:
+	_drop_transport()
+	lobby = {}
+	slot = -1
+	is_host = false
+	player_id = 0
+	resume_token = 0
+	reconnecting = false
+	resume_fail_code = 0
+	_awaiting_resume = false
+	arena = null
+	_auto_start_at = 0
+	_pending_emit_disconnected = false
+	if loader != null and is_instance_valid(loader):
+		loader.reset()
+
+
+## Releases the transport but keeps the match identity (slot / token / Arena) for RESUME.
+func _drop_transport() -> void:
 	var old_api := api
 	var old_peer := peer
 	api = null
@@ -246,15 +323,6 @@ func _teardown() -> void:
 		old_peer.close()
 	connecting = false
 	online = false
-	lobby = {}
-	slot = -1
-	is_host = false
-	player_id = 0
-	arena = null
-	_auto_start_at = 0
-	_pending_emit_disconnected = false
-	if loader != null and is_instance_valid(loader):
-		loader.reset()
 
 
 func _process(delta: float) -> void:
@@ -263,8 +331,11 @@ func _process(delta: float) -> void:
 		if _fx_dbg_t >= 5.0:
 			_fx_dbg_t = 0.0
 			_print_fx_debug()
-	if test_mode and arena != null:
+	if test_mode and arena != null and not reconnecting:
 		_run_test_input(delta)
+	if reconnecting:
+		if _process_reconnect_state():
+			return
 	if api == null:
 		_flush_teardown()
 		return
@@ -273,6 +344,18 @@ func _process(delta: float) -> void:
 	_polling = false
 	# Anything a signal handler asked for (disconnect, reconnect, failure) runs here, with the
 	# poll() stack frame gone.
+	if _pending_resume_fail >= 0:
+		var fail_code := _pending_resume_fail
+		_pending_resume_fail = -1
+		_fail_resume(fail_code, "server code=%d" % fail_code)
+		return
+	if _pending_reconnect:
+		_pending_reconnect = false
+		if reconnecting:
+			_retry_transport()
+		else:
+			_begin_reconnect()
+		return
 	if _pending_teardown:
 		_flush_teardown()
 		return
@@ -286,13 +369,13 @@ func _process(delta: float) -> void:
 	if online and peer.get_connection_status() == MultiplayerPeer.CONNECTION_DISCONNECTED \
 			and not _closing:
 		_on_server_disconnected()
-		if api == null:
+		if api == null or _pending_reconnect:
 			return
 	if _auto_start_at > 0 and Time.get_ticks_msec() >= _auto_start_at:
 		_auto_start_at = 0
 		_auto_start_sent = true
 		send_start()
-	if online and arena != null and is_instance_valid(arena):
+	if online and not reconnecting and arena != null and is_instance_valid(arena):
 		_send_input()
 
 
@@ -300,6 +383,12 @@ func _on_connected() -> void:
 	connecting = false
 	online = true
 	_closing = false
+	if reconnecting:
+		logged.emit("net: reconnect link up, sending RESUME")
+		_send_resume()
+		_awaiting_resume = true
+		_resume_sent_ms = Time.get_ticks_msec()
+		return
 	logged.emit("net: connected to %s:%d" % [host, port])
 	connected.emit()
 	if auto_play:
@@ -311,14 +400,132 @@ func _on_connected() -> void:
 func _on_connection_failed() -> void:
 	if _closing:
 		return
+	if reconnecting:
+		_pending_reconnect = true
+		return
 	_request_teardown("connection failed", true)
 
 
 func _on_server_disconnected() -> void:
 	if _closing:
 		return
+	if reconnecting:
+		# The freshly opened resume link dropped too: retry until the grace deadline.
+		_pending_reconnect = true
+		return
 	var was := online
+	if arena != null and is_instance_valid(arena) and not arena.over and resume_token != 0:
+		_pending_reconnect = true
+		_closing = true
+		logged.emit("net: connection lost, reconnecting")
+		return
 	_request_teardown("server disconnected", was)
+
+
+# ---------------- mid-match reconnect ----------------
+
+## Called after poll() returns, so the old peer is safe to release.
+func _begin_reconnect() -> void:
+	_closing = false
+	if resume_token == 0 or arena == null or not is_instance_valid(arena) or arena.over:
+		_request_teardown("server disconnected", true)
+		return
+	_drop_transport()
+	reconnecting = true
+	_awaiting_resume = false
+	resume_fail_code = 0
+	_reconnect_until_ms = Time.get_ticks_msec() + reconnect_grace_ms
+	_next_retry_ms = Time.get_ticks_msec() + reconnect_retry_ms
+	logged.emit("net: reconnecting (%ds grace)" % int(reconnect_grace_ms / 1000))
+
+
+func _retry_transport() -> void:
+	if not reconnecting:
+		return
+	_drop_transport()
+	_awaiting_resume = false
+	_closing = false
+	_next_retry_ms = Time.get_ticks_msec() + reconnect_retry_ms
+
+
+## Returns true when the caller should stop _process() for this frame.
+func _process_reconnect_state() -> bool:
+	var now := Time.get_ticks_msec()
+	if resume_token == 0 or arena == null or not is_instance_valid(arena) or arena.over:
+		_fail_resume(RESUME_FAIL_EXPIRED, "match ended")
+		return true
+	if now >= _reconnect_until_ms:
+		_fail_resume(RESUME_FAIL_TIMEOUT, "timed out")
+		return true
+	if api == null:
+		if now >= _next_retry_ms:
+			_open_resume_link()
+		return true
+	if _awaiting_resume and now - _resume_sent_ms > RESUME_REPLY_TIMEOUT_MS:
+		_retry_transport()
+		return true
+	return false
+
+
+func _open_resume_link() -> void:
+	_next_retry_ms = Time.get_ticks_msec() + reconnect_retry_ms
+	var err := _open_connection(host, port)
+	if err != OK:
+		_retry_transport()
+
+
+func _send_resume() -> void:
+	if resume_token == 0:
+		return
+	_send(NetProtocol.encode_resume(resume_token), true)
+
+
+func _apply_resume_ok(packet: PackedByteArray, off: int) -> void:
+	var ok = NetProtocol.decode_resume_ok(packet, off)
+	if ok == null:
+		return
+	slot = int(ok["slot"])
+	resume_token = int(ok["token"])
+	is_host = slot == 0
+	player_id = slot
+	reconnecting = false
+	_awaiting_resume = false
+	online = true
+	resume_fail_code = 0
+	_seq = 0
+	_cmd_tick = 0
+	_last_attack_sent = 0
+	_last_input_ms = 0
+	_move_target = Vector2.INF
+	_was_moving = false
+	if arena != null and is_instance_valid(arena):
+		arena.reset_local_prediction()
+	logged.emit("net: resumed slot=%d" % slot)
+	resumed.emit(slot)
+
+
+func _apply_resume_fail(packet: PackedByteArray, off: int) -> void:
+	var fail = NetProtocol.decode_resume_fail(packet, off)
+	if fail == null:
+		return
+	_pending_resume_fail = int(fail["code"])
+
+
+func _fail_resume(code: int, reason: String) -> void:
+	reconnecting = false
+	_awaiting_resume = false
+	_teardown()
+	resume_fail_code = code
+	logged.emit("net: reconnect failed (%s)" % reason)
+	resume_failed.emit(code)
+
+
+## Seconds left before the client gives up; the HUD countdown reads this.
+func reconnect_seconds_left() -> int:
+	if not reconnecting:
+		return 0
+	return clampi(int(ceil(float(_reconnect_until_ms - Time.get_ticks_msec()) / 1000.0)), 0,
+			int(reconnect_grace_ms / 1000))
 
 
 # ---------------- lobby uplink ----------------
@@ -421,14 +628,20 @@ func _on_peer_packet(_peer_id: int, packet: PackedByteArray) -> void:
 			_decode_lobby(packet, off)
 		MSG_REJECT:
 			_decode_reject(packet, off)
+		MSG_RESUME_OK:
+			_apply_resume_ok(packet, off)
+		MSG_RESUME_FAIL:
+			_apply_resume_fail(packet, off)
 
 
 func _decode_welcome(packet: PackedByteArray, off: int) -> void:
-	if packet.size() < off + 5 or packet.decode_u8(off + 1) != LOBBY_VERSION:
+	var info = NetProtocol.decode_welcome(packet, off)
+	if info == null:
 		return
-	player_id = packet.decode_u8(off + 2)
-	slot = packet.decode_u8(off + 3)
-	is_host = packet.decode_u8(off + 4) != 0
+	player_id = int(info["player_id"])
+	slot = int(info["slot"])
+	is_host = bool(info["is_host"])
+	resume_token = int(info["token"])
 	logged.emit("net: welcome player=%d slot=%d host=%s" % [player_id, slot, str(is_host)])
 
 
@@ -495,6 +708,8 @@ func my_team() -> int:
 # ---------------- game commands ----------------
 
 func _send_command(cmd: Dictionary) -> int:
+	if reconnecting:
+		return ERR_UNCONFIGURED
 	cmd["seq"] = _seq
 	cmd["tick"] = _cmd_tick
 	_seq = (_seq + 1) & 0xFF

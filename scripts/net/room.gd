@@ -154,6 +154,42 @@ func release_slot(slot: int) -> void:
 		print("ROOM slot=%d hero=%d -> bot" % [slot, nid])
 
 
+## A disconnected client came back within the grace window: restore human control exactly
+## where the bot left the hero, with no stale movement / attack intent from the AI.
+func resume_slot(slot: int) -> void:
+	if _finished or arena == null or arena.over:
+		return
+	human_slots[slot] = true
+	_cmds.erase(slot)
+	var nid := int(slot_net.get(slot, 0))
+	var h = arena.by_net_id.get(nid)
+	if h is Hero:
+		var hero := h as Hero
+		hero.is_player = true
+		hero.autopilot = false
+		hero.input_move = Vector2.ZERO
+		hero.has_move_point = false
+		hero.attack_command = false
+		hero.attack_target = null
+		if hero.brain != null:
+			hero.brain.think_t = 0.0
+			hero.brain.retreating = false
+			hero.brain.fight_target = null
+			hero.brain.fight_lock_t = 0.0
+			hero.brain.state = "lane"
+		print("ROOM slot=%d hero=%d -> human (resume)" % [slot, nid])
+
+
+## RESUME_OK follows the reconnect: send the reliable UI state the client missed.
+func resend_inventory(slot: int) -> void:
+	if server == null or arena == null:
+		return
+	var nid := int(slot_net.get(slot, 0))
+	var h = arena.by_net_id.get(nid)
+	if h is Hero:
+		_send_inventory(h as Hero, _catalog_indices(h as Hero))
+
+
 # ---------------- replication ----------------
 
 func _send_snapshot() -> void:

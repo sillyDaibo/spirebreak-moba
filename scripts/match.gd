@@ -594,6 +594,19 @@ func _client_move_dir() -> Vector2:
 	return c.local_move_dir()
 
 
+## net: a reconnect resumes the snapshot stream on a new peer. Drop any prediction history so
+## the first snapshot after RESUME is authoritative instead of easing from a stale position.
+func reset_local_prediction() -> void:
+	if player == null or not is_instance_valid(player):
+		return
+	predicted_pos = player.position
+	_pred_server_pos = player.position
+	_pred_speed = player.move_speed
+	_pred_last_snap_t = Time.get_ticks_msec() / 1000.0
+	_snapshots.clear()
+	_miss.clear()
+
+
 func _remove_net_unit(id: int) -> void:
 	var u: Unit = by_net_id.get(id)
 	by_net_id.erase(id)

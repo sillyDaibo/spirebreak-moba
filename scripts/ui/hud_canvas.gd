@@ -717,6 +717,15 @@ func _draw() -> void:
 		_text(Vector2(size.x * 0.5, 96.0 + 120.0), "AUTOPILOT (F8)", 16, Color("8fe8ff"), 1, 5)
 	if arena.sudden_death and not arena.over:
 		_text(Vector2(size.x * 0.5, 84.0), "SUDDEN DEATH", 14, Color("ff8a5c"), 1, 4)
+	var nc := NetClient.instance
+	if nc != null and is_instance_valid(nc) and nc.reconnecting:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(0, 0, 0, 0.55))
+		var secs := nc.reconnect_seconds_left()
+		_text(Vector2(size.x * 0.5, size.y * 0.40), "Reconnecting... (%ds)" % secs, 40,
+				Color.WHITE, 1, 8)
+		_text(Vector2(size.x * 0.5, size.y * 0.40 + 34.0),
+				"Your hero is held for %ds" % int(nc.reconnect_grace_ms / 1000), 18,
+				Color(1, 1, 1, 0.8), 1, 4)
 
 
 func _draw_minimap(r: Rect2) -> void:
