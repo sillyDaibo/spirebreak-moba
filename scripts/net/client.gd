@@ -38,6 +38,8 @@ const MSG_REJECT := 0x32
 
 const INPUT_HZ := 20.0
 const NAME := "player"
+## ENet retries a silent UDP connect indefinitely; fail it ourselves so the UI can retry.
+const CONNECT_TIMEOUT_MS := 5000
 
 ## The match scene loads a fresh NetClient-dependent Arena; keeping one static handle makes
 ## the Hero guards (scripts/units/hero.gd) a one-line call without scene plumbing.
@@ -71,6 +73,19 @@ var _move_target := Vector2.INF
 var _was_moving := false
 var _closing := false
 
+## SceneMultiplayer.poll() dispatches signals synchronously. Tearing the peer down from one of
+## those callbacks corrupts the API while poll() is still on the stack (signal 11), so every
+## cleanup request is recorded and executed by _process() after poll() returns.
+var _polling := false
+var _pending_teardown := false
+var _pending_reason := ""
+var _pending_emit_disconnected := false
+var _connect_started_ms := 0
+## connect_to() called from a poll callback (e.g. Retry after REJECT) must wait for teardown.
+var _pending_connect := false
+var _pending_host := DEFAULT_HOST
+var _pending_port := DEFAULT_PORT
+
 ## CLI / mock-server convenience: auto HELLO + PICK + READY (and START when host).
 var auto_play := false
 var auto_hero: StringName = &""
@@ -98,7 +113,14 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if instance == self:
 		instance = null
-	disconnect_from()
+	_closing = true
+	if _polling:
+		# Never release the peer while poll() is on the stack; the tree is going away anyway.
+		_pending_teardown = true
+		_pending_reason = "exit"
+		_pending_emit_disconnected = false
+		return
+	_teardown()
 
 
 ## Returns the persistent client, creating it under `root` (usually get_tree().root).
@@ -113,19 +135,34 @@ static func ensure(root: Node) -> NetClient:
 
 # ---------------- connection ----------------
 
+## Safe from any context, including SceneMultiplayer signal callbacks: when called during
+## poll() the teardown is deferred until _process() regains control.
 func connect_to(hostname := DEFAULT_HOST, port_number := DEFAULT_PORT) -> int:
-	disconnect_from()
 	host = hostname
 	port = port_number
-	api = MultiplayerAPI.create_default_interface() as SceneMultiplayer
-	peer = ENetMultiplayerPeer.new()
-	var err := peer.create_client(host, port)
+	_pending_connect = true
+	_pending_host = hostname
+	_pending_port = port_number
+	_closing = true
+	_request_teardown("reconnect", false)
+	return OK
+
+
+func _open_connection(hostname: String, port_number: int) -> int:
+	host = hostname
+	port = port_number
+	var next_api := MultiplayerAPI.create_default_interface() as SceneMultiplayer
+	var next_peer := ENetMultiplayerPeer.new()
+	var err := next_peer.create_client(host, port)
 	if err != OK:
 		logged.emit("net: create_client(%s:%d) failed: %s" % [host, port, error_string(err)])
-		api = null
-		peer = null
+		connecting = false
+		online = false
+		_closing = true
 		disconnected.emit()
 		return err
+	api = next_api
+	peer = next_peer
 	api.multiplayer_peer = peer
 	api.set_root_path(^"/root")
 	api.connected_to_server.connect(_on_connected)
@@ -134,25 +171,77 @@ func connect_to(hostname := DEFAULT_HOST, port_number := DEFAULT_PORT) -> int:
 	api.peer_packet.connect(_on_peer_packet)
 	connecting = true
 	_closing = false
+	_connect_started_ms = Time.get_ticks_msec()
 	logged.emit("net: connecting to %s:%d" % [host, port])
 	return OK
 
 
+## Idempotent, re-entrant. During poll() it only records the request.
 func disconnect_from() -> void:
 	_closing = true
-	connecting = false
-	online = false
-	if api != null:
-		api.multiplayer_peer = null
-	if peer != null:
-		peer.close()
+	_request_teardown("disconnect", false)
+
+
+## Leaves the current match but keeps the connection (post-match -> lobby).
+func leave_match() -> void:
+	arena = null
+	_move_target = Vector2.INF
+	_was_moving = false
+	_auto_start_at = 0
+	if loader != null and is_instance_valid(loader):
+		loader.reset()
+
+
+## Queue (or immediately run) the single teardown path. `emit_disconnected` is remembered so
+## the signal fires after the peer is gone, never from inside poll().
+func _request_teardown(reason: String, emit_disconnected: bool) -> void:
+	_pending_teardown = true
+	if _pending_reason == "":
+		_pending_reason = reason
+	_pending_emit_disconnected = _pending_emit_disconnected or emit_disconnected
+	if not _polling:
+		_flush_teardown()
+
+
+func _flush_teardown() -> void:
+	if not _pending_teardown:
+		return
+	var reason := _pending_reason
+	var emit_disconnected := _pending_emit_disconnected
+	var reconnect := _pending_connect
+	var next_host := _pending_host
+	var next_port := _pending_port
+	_pending_teardown = false
+	_pending_reason = ""
+	_pending_emit_disconnected = false
+	_pending_connect = false
+	_teardown()
+	if emit_disconnected:
+		logged.emit("net: " + reason)
+		disconnected.emit()
+	if reconnect:
+		_open_connection(next_host, next_port)
+
+
+## The only place that releases api/peer. RefCounted handles the rest; never free().
+func _teardown() -> void:
+	var old_api := api
+	var old_peer := peer
 	api = null
 	peer = null
+	if old_api != null:
+		old_api.multiplayer_peer = null
+	if old_peer != null:
+		old_peer.close()
+	connecting = false
+	online = false
 	lobby = {}
 	slot = -1
 	is_host = false
 	player_id = 0
 	arena = null
+	_auto_start_at = 0
+	_pending_emit_disconnected = false
 	if loader != null and is_instance_valid(loader):
 		loader.reset()
 
@@ -161,24 +250,40 @@ func _process(delta: float) -> void:
 	if test_mode and arena != null:
 		_run_test_input(delta)
 	if api == null:
+		_flush_teardown()
 		return
+	_polling = true
 	api.poll()
+	_polling = false
+	# Anything a signal handler asked for (disconnect, reconnect, failure) runs here, with the
+	# poll() stack frame gone.
+	if _pending_teardown:
+		_flush_teardown()
+		return
 	if peer == null:
 		return
+	if connecting and not online \
+			and Time.get_ticks_msec() - _connect_started_ms > CONNECT_TIMEOUT_MS:
+		_on_connection_failed()
+		if api == null:
+			return
 	if online and peer.get_connection_status() == MultiplayerPeer.CONNECTION_DISCONNECTED \
 			and not _closing:
 		_on_server_disconnected()
+		if api == null:
+			return
 	if _auto_start_at > 0 and Time.get_ticks_msec() >= _auto_start_at:
 		_auto_start_at = 0
 		_auto_start_sent = true
 		send_start()
-	if online and arena != null:
+	if online and arena != null and is_instance_valid(arena):
 		_send_input()
 
 
 func _on_connected() -> void:
 	connecting = false
 	online = true
+	_closing = false
 	logged.emit("net: connected to %s:%d" % [host, port])
 	connected.emit()
 	if auto_play:
@@ -188,30 +293,16 @@ func _on_connected() -> void:
 
 
 func _on_connection_failed() -> void:
-	connecting = false
-	online = false
-	if peer != null:
-		peer.close()
-	api = null
-	peer = null
-	logged.emit("net: connection failed")
-	disconnected.emit()
+	if _closing:
+		return
+	_request_teardown("connection failed", true)
 
 
 func _on_server_disconnected() -> void:
 	if _closing:
 		return
 	var was := online
-	online = false
-	connecting = false
-	if peer != null:
-		peer.close()
-	api = null
-	peer = null
-	arena = null
-	logged.emit("net: server disconnected")
-	if was:
-		disconnected.emit()
+	_request_teardown("server disconnected", was)
 
 
 # ---------------- lobby uplink ----------------
@@ -487,7 +578,9 @@ func _send_input() -> void:
 	if now - _last_input_ms < int(1000.0 / INPUT_HZ):
 		return
 	_last_input_ms = now
-	if arena == null or arena.player == null:
+	if arena == null or not is_instance_valid(arena) or arena.player == null:
+		if arena != null and not is_instance_valid(arena):
+			arena = null
 		return
 	_cmd_tick = last_tick
 
