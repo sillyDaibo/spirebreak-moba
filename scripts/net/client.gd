@@ -18,6 +18,8 @@ signal match_started(data: Dictionary)
 signal match_over(data: Dictionary)
 signal snapshot(bytes: PackedByteArray)
 signal cast_fx(data: Dictionary)
+signal shot_fx(data: Dictionary)
+signal impact_fx(data: Dictionary)
 signal kill_event(killer: int, victim: int)
 signal rejected(code: int)
 signal logged(text: String)
@@ -377,6 +379,14 @@ func _on_peer_packet(_peer_id: int, packet: PackedByteArray) -> void:
 			var cf = NetProtocol.decode_cast_fx(packet.slice(off))
 			if cf != null:
 				cast_fx.emit(cf)
+		NetProtocol.EVENT_SHOT:
+			var sf = NetProtocol.decode_shot(packet.slice(off))
+			if sf != null:
+				shot_fx.emit(sf)
+		NetProtocol.EVENT_IMPACT:
+			var imf = NetProtocol.decode_impact(packet.slice(off))
+			if imf != null:
+				impact_fx.emit(imf)
 		NetProtocol.EVENT_KILL:
 			var ke = NetProtocol.decode_kill(packet.slice(off))
 			if ke != null:

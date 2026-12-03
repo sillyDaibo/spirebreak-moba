@@ -45,6 +45,11 @@ var last_snapshot_bytes := 0
 var snapshots_sent := 0
 var kills_sent := 0
 var casts_sent := 0
+var shots_sent := 0
+var impacts_sent := 0
+var cast_fx_sent := 0
+## FX payload bytes (one copy; broadcast multiplies by the peer count).
+var fx_bytes := 0
 
 var _cmds := {}
 var _finished := false
@@ -60,6 +65,7 @@ func _ready() -> void:
 	arena.sim_substeps = maxi(1, sim_substeps)
 	arena.lineup = {"dawn": dawn_lineup, "dusk": dusk_lineup}
 	add_child(arena)
+	arena.net_fx.connect(_on_net_fx)
 
 	slot_net.clear()
 	net_slot.clear()
@@ -159,21 +165,41 @@ func _finish_match() -> void:
 	_finished = true
 	if server != null:
 		server.broadcast(NetProtocol.encode_match_over(arena.winner, arena.end_reason), RELIABLE)
-	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d casts=%d dbg=%s" %
-			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, kills_sent, casts_sent, str(arena.dbg)])
+	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d casts=%d shots=%d cast_fx=%d impacts=%d fx_bytes=%d dbg=%s" %
+			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, kills_sent, casts_sent,
+			shots_sent, cast_fx_sent, impacts_sent, fx_bytes, str(arena.dbg)])
 	finished.emit(arena.winner, arena.end_reason)
 
 
-## CAST_FX (0x12): a reliable one-shot effect at the caster's position. The payload has no
-## direction/aim, so the client plays an impact ring; x/y are quantized world pixels.
-func _note_cast(h: Hero, ab: AbilityData) -> void:
-	if _finished or server == null or h == null:
+## FX events (SHOT / CAST_FX / IMPACT): pure presentation, so unreliable.
+func _on_net_fx(event_type: int, data: Dictionary) -> void:
+	if _finished or server == null:
 		return
-	var slot := 0
-	if h.data != null and ab != null:
-		var idx := h.data.abilities.find(ab)
-		if idx >= 0:
-			slot = idx
-	var q := NetCommands.quantize_pos(h.position)
+	var bytes := PackedByteArray()
+	match event_type:
+		NetProtocol.EVENT_SHOT:
+			shots_sent += 1
+			bytes = NetProtocol.encode_shot(int(data.get("src", 0)), int(data.get("target", 0)),
+					int(data.get("style", 0)), int(data.get("dx", 0)), int(data.get("dy", 0)))
+		NetProtocol.EVENT_CAST_FX:
+			cast_fx_sent += 1
+			bytes = NetProtocol.encode_cast_fx(int(data.get("net_id", 0)), int(data.get("slot", 0)),
+					int(data.get("kind", 0)), int(data.get("x", 0)), int(data.get("y", 0)),
+					int(data.get("dx", 0)), int(data.get("dy", 0)), int(data.get("radius", 0)),
+					int(data.get("duration_ms", 0)), int(data.get("delay_ms", 0)))
+		NetProtocol.EVENT_IMPACT:
+			impacts_sent += 1
+			bytes = NetProtocol.encode_impact(int(data.get("src", 0)), int(data.get("x", 0)),
+					int(data.get("y", 0)), int(data.get("kind", 0)), int(data.get("radius", 0)))
+	if bytes.is_empty():
+		return
+	fx_bytes += bytes.size()
+	server.broadcast(bytes, UNRELIABLE)
+
+
+## Counts hero skill activations for the end-of-match log (the CAST_FX stream now comes
+## from Arena's FX nodes, not from this hook).
+func _note_cast(h: Hero, _ab: AbilityData) -> void:
+	if _finished or h == null:
+		return
 	casts_sent += 1
-	server.broadcast(NetProtocol.encode_cast_fx(h.net_id, slot, q.x, q.y), RELIABLE)

@@ -8,7 +8,7 @@ extends RefCounted
 ##
 ## Command:  u8 type, u8 seq, u32 tick, payload        (payload layout in NetCommands)
 ## Snapshot: u8 magic (0x53), u8 version (1), u32 tick, u16 count, count x 25 bytes.
-## Event:    u8 event_type, u8 version, payload        (reliable, see encode_* below)
+## Event:    u8 event_type, u8 version, payload        (see encode_* below)
 
 const SNAPSHOT_MAGIC := 0x53
 const SNAPSHOT_VERSION := 1
@@ -16,13 +16,37 @@ const SNAPSHOT_HEADER_SIZE := 8
 const SNAPSHOT_RECORD_SIZE := 25
 const SNAPSHOT_MAX_COUNT := 65535
 
-## Reliable event ids / version (ENet reliable channel).
+## Event ids / version. MATCH_START / MATCH_OVER / KILL are reliable, the FX stream is
+## unreliable (a dropped visual never affects state).
 const EVENT_VERSION := 1
 const EVENT_MATCH_START := 0x10
 const EVENT_MATCH_OVER := 0x11
 const EVENT_CAST_FX := 0x12
 const EVENT_KILL := 0x13
+const EVENT_SHOT := 0x14
+const EVENT_IMPACT := 0x15
 const EVENT_HEADER_SIZE := 2
+
+## CAST_FX.kind (section 6).
+const CAST_KIND_AREA := 0
+const CAST_KIND_LINE := 1
+const CAST_KIND_RING := 2
+const CAST_KIND_BEAM := 3
+const CAST_KIND_SLASH := 4
+const CAST_KIND_OTHER := 5
+
+## SHOT.style (section 6).
+const SHOT_STYLE_BOLT := 0
+const SHOT_STYLE_ARROW := 1
+const SHOT_STYLE_TOWER := 2
+const SHOT_STYLE_SIEGE := 3
+const SHOT_STYLE_ORB := 4
+
+## IMPACT.kind (section 6).
+const IMPACT_HIT := 0
+const IMPACT_BOOM := 1
+const IMPACT_DEATH := 2
+const IMPACT_HEAL := 3
 
 ## Snapshot record flags.
 const FLAG_ALIVE := 1
@@ -268,29 +292,99 @@ static func decode_match_over(bytes: PackedByteArray) -> Variant:
 	return {"winner": bytes.decode_u8(2), "reason": raw.get_string_from_utf8()}
 
 
-## CAST_FX: u16 net_id, u8 slot, i16 x, i16 y (world position, px / 4).
-static func encode_cast_fx(net_id: int, slot: int, x: int, y: int) -> PackedByteArray:
+## CAST_FX: u16 net_id, u8 slot, u8 kind, i16 x, i16 y, i16 dx, i16 dy, u16 radius,
+##          u16 duration_ms, u16 delay_ms.
+## x / y / radius are px / 4, dx / dy are a unit direction x 1000.
+static func encode_cast_fx(net_id: int, slot: int, kind: int, x: int, y: int,
+		dx: int, dy: int, radius: int, duration_ms: int, delay_ms: int) -> PackedByteArray:
 	var b := PackedByteArray()
-	b.resize(EVENT_HEADER_SIZE + 7)
+	b.resize(EVENT_HEADER_SIZE + 18)
 	b.encode_u8(0, EVENT_CAST_FX)
 	b.encode_u8(1, EVENT_VERSION)
 	b.encode_u16(2, clampi(net_id, 0, 65535))
 	b.encode_u8(4, clampi(slot, 0, 255))
-	_put_i16(b, 5, x)
-	_put_i16(b, 7, y)
+	b.encode_u8(5, clampi(kind, 0, 255))
+	_put_i16(b, 6, x)
+	_put_i16(b, 8, y)
+	_put_i16(b, 10, dx)
+	_put_i16(b, 12, dy)
+	b.encode_u16(14, clampi(radius, 0, 65535))
+	b.encode_u16(16, clampi(duration_ms, 0, 65535))
+	b.encode_u16(18, clampi(delay_ms, 0, 65535))
 	return b
 
 
-## Returns {"net_id": int, "slot": int, "x": int, "y": int} or null.
+## Returns {net_id, slot, kind, x, y, dx, dy, radius, duration_ms, delay_ms} or null.
 static func decode_cast_fx(bytes: PackedByteArray) -> Variant:
-	if not _event_header_ok(bytes, EVENT_CAST_FX) or bytes.size() < EVENT_HEADER_SIZE + 7:
+	if not _event_header_ok(bytes, EVENT_CAST_FX) or bytes.size() < EVENT_HEADER_SIZE + 18:
 		return null
 	return {
 		"net_id": bytes.decode_u16(2),
 		"slot": bytes.decode_u8(4),
-		"x": _get_i16(bytes, 5),
-		"y": _get_i16(bytes, 7),
+		"kind": bytes.decode_u8(5),
+		"x": _get_i16(bytes, 6),
+		"y": _get_i16(bytes, 8),
+		"dx": _get_i16(bytes, 10),
+		"dy": _get_i16(bytes, 12),
+		"radius": bytes.decode_u16(14),
+		"duration_ms": bytes.decode_u16(16),
+		"delay_ms": bytes.decode_u16(18),
 	}
+
+
+## SHOT: u16 src_net_id, u16 target_net_id, u8 style, i16 dx, i16 dy (direction x 1000).
+static func encode_shot(src_net_id: int, target_net_id: int, style: int, dx: int, dy: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(EVENT_HEADER_SIZE + 9)
+	b.encode_u8(0, EVENT_SHOT)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u16(2, clampi(src_net_id, 0, 65535))
+	b.encode_u16(4, clampi(target_net_id, 0, 65535))
+	b.encode_u8(6, clampi(style, 0, 255))
+	_put_i16(b, 7, dx)
+	_put_i16(b, 9, dy)
+	return b
+
+
+## Returns {"src": int, "target": int, "style": int, "dx": int, "dy": int} or null.
+static func decode_shot(bytes: PackedByteArray) -> Variant:
+	if not _event_header_ok(bytes, EVENT_SHOT) or bytes.size() < EVENT_HEADER_SIZE + 9:
+		return null
+	return {
+		"src": bytes.decode_u16(2),
+		"target": bytes.decode_u16(4),
+		"style": bytes.decode_u8(6),
+		"dx": _get_i16(bytes, 7),
+		"dy": _get_i16(bytes, 9),
+	}
+
+
+## IMPACT: u16 src_net_id, i16 x, i16 y (px / 4), u8 kind, u16 radius (px / 4).
+static func encode_impact(src_net_id: int, x: int, y: int, kind: int, radius: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(EVENT_HEADER_SIZE + 9)
+	b.encode_u8(0, EVENT_IMPACT)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u16(2, clampi(src_net_id, 0, 65535))
+	_put_i16(b, 4, x)
+	_put_i16(b, 6, y)
+	b.encode_u8(8, clampi(kind, 0, 255))
+	b.encode_u16(9, clampi(radius, 0, 65535))
+	return b
+
+
+## Returns {"src": int, "x": int, "y": int, "kind": int, "radius": int} or null.
+static func decode_impact(bytes: PackedByteArray) -> Variant:
+	if not _event_header_ok(bytes, EVENT_IMPACT) or bytes.size() < EVENT_HEADER_SIZE + 9:
+		return null
+	return {
+		"src": bytes.decode_u16(2),
+		"x": _get_i16(bytes, 4),
+		"y": _get_i16(bytes, 6),
+		"kind": bytes.decode_u8(8),
+		"radius": bytes.decode_u16(9),
+	}
+
 
 
 ## KILL: u16 killer_net_id, u16 victim_net_id (0 = no credited killer).
@@ -316,7 +410,7 @@ static func event_type(bytes: PackedByteArray) -> int:
 	if bytes.size() < EVENT_HEADER_SIZE:
 		return -1
 	var t := bytes.decode_u8(0)
-	if t < EVENT_MATCH_START or t > EVENT_KILL:
+	if t < EVENT_MATCH_START or t > EVENT_IMPACT:
 		return -1
 	return t
 
