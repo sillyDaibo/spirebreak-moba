@@ -1,0 +1,173 @@
+extends SceneTree
+## Headless unit tests for the network wire format (no Arena, no ENet).
+##   godot --headless --path . -s tools/test_protocol.gd
+## Exits 0 when every check passes, 1 otherwise.
+
+var _checks := 0
+var _fail := 0
+
+
+func _initialize() -> void:
+	_test_commands()
+	_test_command_batch()
+	_test_snapshot()
+	_test_invalid_packets()
+	_test_validation_and_helpers()
+	if _fail == 0:
+		print("PASS: %d checks" % _checks)
+		quit(0)
+	else:
+		push_error("FAIL: %d of %d checks failed" % [_fail, _checks])
+		quit(1)
+
+
+func _check(ok: bool, msg: String) -> void:
+	_checks += 1
+	if not ok:
+		_fail += 1
+		push_error("FAIL: " + msg)
+
+
+func _check_eq(got, want, msg: String) -> void:
+	_check(got == want, "%s (got %s, want %s)" % [msg, str(got), str(want)])
+
+
+func _roundtrip_command(cmd: Dictionary, label: String) -> void:
+	var bytes := NetProtocol.encode_command(cmd)
+	_check_eq(bytes.size(), NetCommands.command_size(int(cmd["type"])), label + " size")
+	var back := NetProtocol.decode_command(bytes)
+	_check_eq(back, cmd, label + " roundtrip")
+
+
+func _test_commands() -> void:
+	_roundtrip_command({"type": NetCommands.MOVE, "seq": 0, "tick": 0, "dx": 0, "dy": 0}, "MOVE zero")
+	_roundtrip_command({"type": NetCommands.MOVE, "seq": 1, "tick": 123, "dx": 1000, "dy": -1000}, "MOVE unit")
+	_roundtrip_command({"type": NetCommands.MOVE, "seq": 255, "tick": 4294967295, "dx": -32768, "dy": 32767}, "MOVE bounds")
+	_roundtrip_command({"type": NetCommands.ATTACK, "seq": 2, "tick": 5, "target_net_id": 0}, "ATTACK auto")
+	_roundtrip_command({"type": NetCommands.ATTACK, "seq": 3, "tick": 6, "target_net_id": 65535}, "ATTACK bounds")
+	_roundtrip_command({"type": NetCommands.STOP, "seq": 4, "tick": 7}, "STOP")
+	_roundtrip_command({"type": NetCommands.RECALL, "seq": 5, "tick": 8}, "RECALL")
+	_roundtrip_command({"type": NetCommands.HEAL, "seq": 6, "tick": 9}, "HEAL")
+	_roundtrip_command({"type": NetCommands.CAST, "seq": 7, "tick": 10, "slot": 3, "aim": NetCommands.AIM_TARGET, "x": -32768, "y": 32767, "target": 65535}, "CAST bounds")
+	_roundtrip_command({"type": NetCommands.CAST, "seq": 8, "tick": 11, "slot": 0, "aim": NetCommands.AIM_NONE, "x": 0, "y": 0, "target": 0}, "CAST auto")
+	_roundtrip_command({"type": NetCommands.ITEM, "seq": 9, "tick": 12, "slot": 2, "aim": NetCommands.AIM_DIR, "x": 1275, "y": -1275, "target": 7}, "ITEM")
+	_roundtrip_command({"type": NetCommands.BUY, "seq": 10, "tick": 13, "catalog_index": 0}, "BUY min")
+	_roundtrip_command({"type": NetCommands.BUY, "seq": 11, "tick": 14, "catalog_index": 255}, "BUY max")
+	_roundtrip_command({"type": NetCommands.SKILL_UP, "seq": 12, "tick": 15, "slot": 0}, "SKILL_UP min")
+	_roundtrip_command({"type": NetCommands.SKILL_UP, "seq": 13, "tick": 16, "slot": 3}, "SKILL_UP max")
+
+
+func _test_command_batch() -> void:
+	var cmds := [
+		{"type": NetCommands.MOVE, "seq": 1, "tick": 100, "dx": 700, "dy": -700},
+		{"type": NetCommands.CAST, "seq": 2, "tick": 100, "slot": 1, "aim": NetCommands.AIM_POINT, "x": 400, "y": 500, "target": 0},
+		{"type": NetCommands.BUY, "seq": 3, "tick": 100, "catalog_index": 9},
+	]
+	var bytes := NetProtocol.encode_commands(cmds)
+	var back := NetProtocol.decode_commands(bytes)
+	_check_eq(back.size(), 3, "batch count")
+	for i in cmds.size():
+		_check_eq(back[i], cmds[i], "batch item %d" % i)
+
+
+func _test_snapshot() -> void:
+	var empty := NetProtocol.encode_snapshot(0, [])
+	_check_eq(empty.size(), NetProtocol.SNAPSHOT_HEADER_SIZE, "empty snapshot size")
+	var eback := NetProtocol.decode_snapshot(empty)
+	_check_eq(int(eback.get("tick", -1)), 0, "empty snapshot tick")
+	_check_eq(eback.get("records", null), [], "empty snapshot records")
+
+	var records := [
+		{
+			"net_id": 65535, "kind": 0, "team": 1, "x": -32768, "y": 32767,
+			"hp": 0, "max_hp": 65535, "mana_pct": 255, "level": 12, "flags": 15,
+			"facing": -128, "gold": 65535, "cds": [0, 255, 12, 7],
+		},
+		{
+			"net_id": 1, "kind": 1, "team": 0, "x": 0, "y": -1,
+			"hp": 1, "max_hp": 1, "mana_pct": 0, "level": 1, "flags": 1,
+			"facing": 127, "gold": 0, "cds": [255, 0, 0, 0],
+		},
+		{
+			"net_id": 2, "kind": 2, "team": 1, "x": 1275, "y": -1275,
+			"hp": 500, "max_hp": 1000, "mana_pct": 0, "level": 255, "flags": 5,
+			"facing": 0, "gold": 0, "cds": [1, 2, 3, 4],
+		},
+	]
+	var bytes := NetProtocol.encode_snapshot(4294967295, records)
+	_check_eq(bytes.size(), NetProtocol.SNAPSHOT_HEADER_SIZE + 3 * NetProtocol.SNAPSHOT_RECORD_SIZE, "snapshot size")
+	var back := NetProtocol.decode_snapshot(bytes)
+	_check_eq(int(back.get("tick", -1)), 4294967295, "snapshot tick")
+	var got: Array = back.get("records", [])
+	_check_eq(got.size(), records.size(), "snapshot count")
+	for i in records.size():
+		_check_eq(got[i], records[i], "snapshot record %d" % i)
+
+
+func _test_invalid_packets() -> void:
+	_check_eq(NetProtocol.decode_command(PackedByteArray()), {}, "empty command rejected")
+	_check_eq(NetProtocol.decode_command(_bytes([1, 2, 3, 4, 5])), {}, "truncated header rejected")
+	_check_eq(NetProtocol.decode_command(_bytes([0, 0, 0, 0, 0, 0])), {}, "unknown type rejected")
+	var cast := NetProtocol.encode_command({"type": NetCommands.CAST, "seq": 1, "tick": 1, "slot": 0, "aim": 0, "x": 0, "y": 0, "target": 0})
+	cast.resize(cast.size() - 1)
+	_check_eq(NetProtocol.decode_command(cast), {}, "truncated payload rejected")
+
+	_check_eq(NetProtocol.decode_snapshot(PackedByteArray()), {}, "empty snapshot rejected")
+	var snap := NetProtocol.encode_snapshot(1, [])
+	var bad_magic := snap.duplicate()
+	bad_magic[0] = 0
+	_check_eq(NetProtocol.decode_snapshot(bad_magic), {}, "bad magic rejected")
+	var bad_version := snap.duplicate()
+	bad_version[1] = 2
+	_check_eq(NetProtocol.decode_snapshot(bad_version), {}, "bad version rejected")
+	var truncated := NetProtocol.encode_snapshot(1, [{"net_id": 1, "kind": 1, "team": 0, "x": 0, "y": 0, "hp": 1, "max_hp": 1, "mana_pct": 0, "level": 1, "flags": 1, "facing": 0, "gold": 0, "cds": [0, 0, 0, 0]}])
+	truncated.resize(truncated.size() - 1)
+	_check_eq(NetProtocol.decode_snapshot(truncated), {}, "truncated snapshot rejected")
+
+	var one := NetProtocol.encode_command({"type": NetCommands.STOP, "seq": 1, "tick": 1})
+	var with_garbage := one.duplicate()
+	with_garbage.append_array(_bytes([9, 9, 9]))
+	_check_eq(NetProtocol.decode_commands(with_garbage).size(), 1, "batch stops at garbage")
+
+
+func _test_validation_and_helpers() -> void:
+	_check(NetCommands.validate({"type": NetCommands.MOVE, "seq": 0, "tick": 0, "dx": 1000, "dy": -1000}), "validate move")
+	_check(not NetCommands.validate({"type": NetCommands.MOVE, "seq": 0, "tick": 0, "dx": 1001, "dy": 0}), "reject large move")
+	_check(not NetCommands.validate({"type": NetCommands.MOVE, "seq": -1, "tick": 0, "dx": 0, "dy": 0}), "reject bad seq")
+	_check(not NetCommands.validate({"type": NetCommands.MOVE, "seq": 256, "tick": 0, "dx": 0, "dy": 0}), "reject large seq")
+	_check(not NetCommands.validate({"type": NetCommands.MOVE, "seq": 0, "tick": -1, "dx": 0, "dy": 0}), "reject negative tick")
+	_check(not NetCommands.validate({"type": 99, "seq": 0, "tick": 0}), "reject unknown type")
+	_check(NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 3, "aim": 3, "x": -32768, "y": 32767, "target": 65535}), "validate cast")
+	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 4, "aim": 0, "x": 0, "y": 0, "target": 0}), "reject cast slot")
+	_check(not NetCommands.validate({"type": NetCommands.CAST, "seq": 0, "tick": 0, "slot": 0, "aim": 4, "x": 0, "y": 0, "target": 0}), "reject cast aim")
+	_check(not NetCommands.validate({"type": NetCommands.BUY, "seq": 0, "tick": 0, "catalog_index": 256}), "reject buy index")
+	_check(not NetCommands.validate({"type": NetCommands.SKILL_UP, "seq": 0, "tick": 0, "slot": 4}), "reject skill slot")
+	_check(not NetCommands.validate({"type": NetCommands.ATTACK, "seq": 0, "tick": 0, "target_net_id": 65536}), "reject attack target")
+
+	_check_eq(NetCommands.command_size(NetCommands.MOVE), 10, "MOVE size")
+	_check_eq(NetCommands.command_size(NetCommands.ATTACK), 8, "ATTACK size")
+	_check_eq(NetCommands.command_size(NetCommands.STOP), 6, "STOP size")
+	_check_eq(NetCommands.command_size(NetCommands.CAST), 14, "CAST size")
+	_check_eq(NetCommands.command_size(NetCommands.ITEM), 14, "ITEM size")
+	_check_eq(NetCommands.command_size(NetCommands.BUY), 7, "BUY size")
+	_check_eq(NetCommands.command_size(NetCommands.SKILL_UP), 7, "SKILL_UP size")
+
+	_check_eq(NetCommands.quantize_pos(Vector2(100.0, -200.0)), Vector2i(25, -50), "quantize pos")
+	_check_eq(NetCommands.dequantize_pos(25, -50), Vector2(100.0, -200.0), "dequantize pos")
+	_check_eq(NetCommands.quantize_move(Vector2.RIGHT), Vector2i(1000, 0), "quantize move")
+	_check(NetCommands.move_vector(1000, 0).is_equal_approx(Vector2.RIGHT), "move vector unit")
+	_check(NetCommands.move_vector(3000, 4000).is_equal_approx(Vector2(0.6, 0.8)), "move vector normalized")
+	_check_eq(NetCommands.move_vector(0, 0), Vector2.ZERO, "move vector zero")
+
+	for i in 5:
+		_check_eq(NetCommands.rate_ok(i), i < NetCommands.MAX_PER_TICK, "rate_ok %d" % i)
+	_check(NetCommands.is_expired({"tick": 10}, 5000), "expired old")
+	_check(not NetCommands.is_expired({"tick": 5000}, 5000), "fresh command")
+	_check(NetCommands.is_expired({"tick": 6000}, 5000), "expired future")
+
+
+func _bytes(values: Array) -> PackedByteArray:
+	var b := PackedByteArray()
+	for v in values:
+		b.append(int(v))
+	return b
