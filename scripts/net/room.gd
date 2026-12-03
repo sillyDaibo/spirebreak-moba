@@ -1,0 +1,158 @@
+class_name NetRoom
+extends Node
+## One authoritative match: owns the Arena, feeds client commands into it and replicates
+## snapshots / reliable events back through the GameServer.
+##
+## Commands are buffered per slot and drained at the start of every physics tick, before the
+## Arena child steps. Snapshots go out every 3rd physics tick (20 Hz) on the unreliable channel.
+
+signal finished(winner: int, reason: String)
+
+const SNAPSHOT_EVERY := 3
+const RELIABLE := MultiplayerPeer.TRANSFER_MODE_RELIABLE
+const UNRELIABLE := MultiplayerPeer.TRANSFER_MODE_UNRELIABLE
+
+
+## Arena subclass: the only way to see the credited killer before Arena.on_unit_died clears
+## recent_attackers. Everything else is inherited unchanged.
+class TrackedArena extends Arena:
+	var room_ref
+
+	func on_unit_died(u: Unit, killer: Unit) -> void:
+		if room_ref != null:
+			room_ref._note_death(u, killer)
+		super.on_unit_died(u, killer)
+
+
+var server: GameServer
+var config: MatchConfig
+var dawn_lineup: Array = []
+var dusk_lineup: Array = []
+## Slots driven by a connected human: slot -> true.
+var human_slots := {}
+var sim_substeps := 1
+
+var arena: Arena
+## slot (0..9) <-> hero net_id, taken from arena.heroes order (dawn 0..4, dusk 0..4).
+var slot_net := {}
+var net_slot := {}
+var last_snapshot_bytes := 0
+var snapshots_sent := 0
+var kills_sent := 0
+
+var _cmds := {}
+var _finished := false
+
+
+func _ready() -> void:
+	arena = load("res://scenes/match.tscn").instantiate()
+	arena.set_script(TrackedArena)
+	arena.room_ref = self
+	# set_script() re-creates the script instance, so the scene-set config must be restored.
+	arena.config = config
+	arena.mode = NetMode.Mode.SERVER
+	arena.sim_substeps = maxi(1, sim_substeps)
+	arena.lineup = {"dawn": dawn_lineup, "dusk": dusk_lineup}
+	add_child(arena)
+
+	slot_net.clear()
+	net_slot.clear()
+	for slot in mini(GameServer.MAX_SLOTS, arena.heroes.size()):
+		var h: Hero = arena.heroes[slot]
+		slot_net[slot] = h.net_id
+		net_slot[h.net_id] = slot
+		if human_slots.has(slot):
+			# BotBrain takes over any hero that is not flagged as a player. Networked heroes
+			# must stay hands-off so only client commands move them.
+			h.is_player = true
+			h.autopilot = false
+		else:
+			h.is_player = false
+			h.autopilot = false
+	print("ROOM ready heroes=%d structures=%d tick_hz=%d" %
+			[arena.heroes.size(), arena.structures.size(), Engine.physics_ticks_per_second])
+
+
+func _physics_process(_delta: float) -> void:
+	if arena == null or _finished:
+		return
+	_drain_commands()
+	# Arena steps after this node (child order), so this snapshot is the previous tick's state.
+	if arena.net_tick % SNAPSHOT_EVERY == 0:
+		_send_snapshot()
+	if arena.over:
+		_finish_match()
+
+
+# ---------------- input ----------------
+
+func queue_command(slot: int, cmd: Dictionary) -> void:
+	if _finished or arena == null or arena.over or not human_slots.has(slot):
+		return
+	if not NetCommands.validate(cmd):
+		return
+	if not _cmds.has(slot):
+		_cmds[slot] = []
+	var buf: Array = _cmds[slot]
+	if buf.size() >= GameServer.MAX_CMD_BACKLOG:
+		return
+	buf.append(cmd)
+
+
+func _drain_commands() -> void:
+	for slot in _cmds.keys():
+		var buf: Array = _cmds[slot]
+		if buf.is_empty():
+			continue
+		var nid := int(slot_net.get(slot, 0))
+		if nid <= 0:
+			buf.clear()
+			continue
+		for i in mini(buf.size(), NetCommands.MAX_PER_TICK):
+			arena.apply_command(nid, buf[i])
+		buf.clear()
+
+
+## A client left mid-match: hand its hero to the bot so the simulation keeps 5v5.
+func release_slot(slot: int) -> void:
+	human_slots.erase(slot)
+	_cmds.erase(slot)
+	var nid := int(slot_net.get(slot, 0))
+	var h = arena.by_net_id.get(nid) if arena != null else null
+	if h is Hero:
+		(h as Hero).is_player = false
+		(h as Hero).autopilot = false
+		print("ROOM slot=%d hero=%d -> bot" % [slot, nid])
+
+
+# ---------------- replication ----------------
+
+func _send_snapshot() -> void:
+	if server == null or arena == null:
+		return
+	var bytes := arena.build_snapshot()
+	last_snapshot_bytes = bytes.size()
+	snapshots_sent += 1
+	server.broadcast(bytes, UNRELIABLE)
+
+
+func _note_death(u: Unit, killer: Unit) -> void:
+	if not (u is Hero) or _finished:
+		return
+	var killer_id := 0
+	if killer is Hero and killer.team != u.team:
+		killer_id = (killer as Hero).net_id
+	kills_sent += 1
+	if server != null:
+		server.broadcast(NetProtocol.encode_kill(killer_id, u.net_id), RELIABLE)
+
+
+func _finish_match() -> void:
+	if _finished:
+		return
+	_finished = true
+	if server != null:
+		server.broadcast(NetProtocol.encode_match_over(arena.winner, arena.end_reason), RELIABLE)
+	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d" %
+			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, kills_sent])
+	finished.emit(arena.winner, arena.end_reason)

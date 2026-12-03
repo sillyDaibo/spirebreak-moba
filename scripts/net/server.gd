@@ -1,0 +1,630 @@
+class_name GameServer
+extends Node
+## Authoritative 5v5 game server: ENet transport, lobby state machine and room lifecycle.
+##
+## Wire format lives in scripts/net/protocol.gd / commands.gd (workstream A). This node owns
+## exactly one SceneMultiplayer + ENetMultiplayerPeer, allocates lobby slots first-come-first-
+## served, and hands the match itself to NetRoom.
+##
+## Run it through tools/serve.gd:
+##     godot --headless --path . -s tools/serve.gd -- port=27015
+
+signal match_started
+signal match_finished(winner: int, reason: String)
+
+const MAX_SLOTS := 10
+const TEAM_SIZE := 5
+const POST_MATCH_DELAY := 5.0
+const MAX_NAME_LEN := 24
+const MAX_CMD_BACKLOG := 16
+
+const MSG_HELLO := 0x20
+const MSG_PICK := 0x21
+const MSG_READY := 0x22
+const MSG_START := 0x23
+
+const MSG_WELCOME := 0x30
+const MSG_LOBBY := 0x31
+const MSG_REJECT := 0x32
+
+const REJECT_FULL := 1
+const REJECT_VERSION := 2
+const REJECT_NOT_HOST := 3
+const REJECT_RUNNING := 4
+
+const RAW_PREFIX := 0x03
+
+enum State { LOBBY, PLAYING, POST_MATCH }
+
+## UDP port to listen on; set before add_child().
+var port := 27015
+## Shown in logs only.
+var server_name := "Spirebreak"
+## Debug fast-forward passed to the Arena (1 = real time).
+var sim_substeps := 1
+
+var state := State.LOBBY
+## One entry per slot: peer (0 = empty/bot), name, pick (-1/255 = auto), ready.
+var slots: Array = []
+## peer_id -> slot. Only connected, accepted peers.
+var peers := {}
+var room: NetRoom = null
+
+var config: MatchConfig
+var roster: Array = []
+
+var api: SceneMultiplayer
+var peer: ENetMultiplayerPeer
+
+var bytes_sent := 0
+var packets_sent := 0
+var send_errors := 0
+var clients_ever := 0
+var matches_played := 0
+var last_match_summary := ""
+
+var _post_timer := 0.0
+var _match_start_ms := 0
+## peer_id -> unix ms at which a rejected peer is disconnected (lets the REJECT flush first).
+var _kick_at := {}
+
+
+func _ready() -> void:
+	config = load("res://data/match_config.tres")
+	roster = config.roster if config != null else []
+	for i in MAX_SLOTS:
+		slots.append({"peer": 0, "name": "", "pick": 255, "ready": false})
+	_setup_transport()
+
+
+func _setup_transport() -> void:
+	var p := ENetMultiplayerPeer.new()
+	var err := p.create_server(port, MAX_SLOTS)
+	if err != OK:
+		push_error("GameServer: create_server(%d) failed: %s" % [port, error_string(err)])
+		return
+	peer = p
+	api = MultiplayerAPI.create_default_interface() as SceneMultiplayer
+	if api == null:
+		push_error("GameServer: no SceneMultiplayer available")
+		return
+	api.set_root_path(get_path())
+	api.multiplayer_peer = peer
+	api.peer_connected.connect(_on_peer_connected)
+	api.peer_disconnected.connect(_on_peer_disconnected)
+	api.peer_packet.connect(_on_peer_packet)
+	print("SERVER listening name=\"%s\" port=%d max_clients=%d roster=%d" %
+			[server_name, port, MAX_SLOTS, roster.size()])
+
+
+func _process(delta: float) -> void:
+	if api != null:
+		api.poll()
+	if not _kick_at.is_empty():
+		var now := Time.get_ticks_msec()
+		for id in _kick_at.keys():
+			if now >= int(_kick_at[id]):
+				_kick_at.erase(id)
+				_kick(int(id))
+	if state == State.POST_MATCH:
+		_post_timer -= delta
+		if _post_timer <= 0.0:
+			_return_to_lobby()
+
+
+func shutdown() -> void:
+	if room != null:
+		room.queue_free()
+		room = null
+	if peer != null:
+		peer.close()
+		peer = null
+	api = null
+
+
+# ---------------- connection / slot management ----------------
+
+func _on_peer_connected(id: int) -> void:
+	if state != State.LOBBY:
+		# MVP: only lobby-stage joins. Say why, then drop the peer after the REJECT flushes.
+		_send_raw(id, _reject_packet(REJECT_RUNNING), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+		_kick_deferred(id)
+		return
+	var slot := _free_slot()
+	if slot < 0:
+		_send_raw(id, _reject_packet(REJECT_FULL), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+		_kick_deferred(id)
+		return
+	slots[slot]["peer"] = id
+	slots[slot]["name"] = "Player %d" % (slot + 1)
+	slots[slot]["pick"] = 255
+	slots[slot]["ready"] = false
+	peers[id] = slot
+	clients_ever += 1
+	print("SERVER join peer=%d slot=%d (%d online)" % [id, slot, peers.size()])
+	_broadcast_lobby()
+
+
+func _on_peer_disconnected(id: int) -> void:
+	_kick_at.erase(id)
+	if not peers.has(id):
+		return
+	var slot := int(peers[id])
+	peers.erase(id)
+	print("SERVER leave peer=%d slot=%d (%d online) state=%s" % [id, slot, peers.size(), state_name()])
+	if state == State.LOBBY:
+		_clear_slot(slot)
+		_broadcast_lobby()
+	else:
+		# Keep the slot reserved for the match, but let a bot drive the hero now.
+		slots[slot]["peer"] = 0
+		slots[slot]["ready"] = false
+		if room != null:
+			room.release_slot(slot)
+
+
+func _kick_deferred(id: int) -> void:
+	_kick_at[id] = Time.get_ticks_msec() + 500
+
+
+func _kick(id: int) -> void:
+	if peer != null:
+		peer.disconnect_peer(id)
+
+
+func _free_slot() -> int:
+	for i in MAX_SLOTS:
+		if int(slots[i]["peer"]) == 0:
+			return i
+	return -1
+
+
+func _clear_slot(slot: int) -> void:
+	slots[slot]["peer"] = 0
+	slots[slot]["name"] = ""
+	slots[slot]["pick"] = 255
+	slots[slot]["ready"] = false
+
+
+func _human_count() -> int:
+	var n := 0
+	for s in slots:
+		if int(s["peer"]) != 0:
+			n += 1
+	return n
+
+
+# ---------------- packet dispatch ----------------
+
+func _on_peer_packet(id: int, packet: PackedByteArray) -> void:
+	if packet.is_empty() or not peers.has(id):
+		return
+	_dispatch(id, packet)
+
+
+func _dispatch(id: int, bytes: PackedByteArray) -> void:
+	if bytes.is_empty():
+		return
+	var type := bytes.decode_u8(0)
+	# SceneMultiplayer may hand us the NETWORK_COMMAND_RAW command byte (0x03) still attached.
+	if type == RAW_PREFIX and _looks_like_payload(bytes.slice(1)):
+		_dispatch(id, bytes.slice(1))
+		return
+	if type >= 0x20 and type <= 0x23:
+		_handle_lobby(id, bytes)
+	elif type >= 1 and type <= 9:
+		_handle_commands(id, bytes)
+
+
+## True when `bytes` parses cleanly as a lobby message or a full command batch. Used only to
+## decide whether a leading 0x03 is SceneMultiplayer's raw prefix (and not a STOP command).
+func _looks_like_payload(bytes: PackedByteArray) -> bool:
+	if bytes.is_empty():
+		return false
+	var t := bytes.decode_u8(0)
+	if t >= 0x20 and t <= 0x23:
+		return bytes.size() >= 2
+	if t >= 1 and t <= 9:
+		return _commands_fit(bytes)
+	return false
+
+
+func _commands_fit(bytes: PackedByteArray) -> bool:
+	var off := 0
+	while off < bytes.size():
+		var cmd := NetProtocol.decode_command(bytes, off)
+		if cmd.is_empty():
+			return false
+		var size := NetCommands.command_size(int(cmd["type"]))
+		if size <= 0 or off + size > bytes.size():
+			return false
+		off += size
+	return off == bytes.size()
+
+
+func _handle_commands(id: int, bytes: PackedByteArray) -> void:
+	if state != State.PLAYING or room == null:
+		return
+	var slot := int(peers.get(id, -1))
+	if slot < 0:
+		return
+	for cmd in NetProtocol.decode_commands(bytes):
+		room.queue_command(slot, cmd)
+
+
+func _handle_lobby(id: int, bytes: PackedByteArray) -> void:
+	if bytes.size() < 2:
+		return
+	var type := bytes.decode_u8(0)
+	if bytes.decode_u8(1) != NetProtocol.EVENT_VERSION:
+		_send(id, _reject_packet(REJECT_VERSION), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+		return
+	var slot := int(peers.get(id, -1))
+	if slot < 0:
+		return
+	match type:
+		MSG_HELLO:
+			_handle_hello(slot, bytes)
+		MSG_PICK:
+			_handle_pick(slot, bytes)
+		MSG_READY:
+			_handle_ready(slot, bytes)
+		MSG_START:
+			_handle_start(slot)
+
+
+func _handle_hello(slot: int, bytes: PackedByteArray) -> void:
+	var name := ""
+	if bytes.size() >= 3:
+		var n := mini(int(bytes.decode_u8(2)), bytes.size() - 3)
+		name = bytes.slice(3, 3 + n).get_string_from_utf8().strip_edges()
+	name = _sanitize_name(name)
+	if name != "":
+		slots[slot]["name"] = name
+	print("SERVER hello slot=%d name=\"%s\"" % [slot, slots[slot]["name"]])
+	_send(int(slots[slot]["peer"]), _welcome_packet(slot), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+	_broadcast_lobby()
+
+
+func _handle_pick(slot: int, bytes: PackedByteArray) -> void:
+	if state != State.LOBBY:
+		_send(int(slots[slot]["peer"]), _reject_packet(REJECT_RUNNING), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+		return
+	if bytes.size() < 3:
+		return
+	var pick := int(bytes.decode_u8(2))
+	if pick == 255:
+		pick = _random_free_hero(slot)
+	elif pick >= roster.size():
+		pick = _random_free_hero(slot)
+	elif _pick_taken(slot, pick):
+		# Same-team duplicates are not allowed: silently switch to a free hero.
+		var free := _random_free_hero(slot, pick)
+		if free >= 0:
+			pick = free
+	slots[slot]["pick"] = pick
+	print("SERVER pick slot=%d hero=%s" % [slot, _hero_name(pick)])
+	_broadcast_lobby()
+
+
+func _handle_ready(slot: int, bytes: PackedByteArray) -> void:
+	if state != State.LOBBY:
+		_send(int(slots[slot]["peer"]), _reject_packet(REJECT_RUNNING), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+		return
+	slots[slot]["ready"] = bytes.size() >= 3 and bytes.decode_u8(2) != 0
+	_broadcast_lobby()
+	_maybe_auto_start()
+
+
+func _handle_start(slot: int) -> void:
+	if state != State.LOBBY:
+		_send(int(slots[slot]["peer"]), _reject_packet(REJECT_RUNNING), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+		return
+	if slot != 0:
+		_send(int(slots[slot]["peer"]), _reject_packet(REJECT_NOT_HOST), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+		return
+	_start_match()
+
+
+func _maybe_auto_start() -> void:
+	if state != State.LOBBY:
+		return
+	var humans := 0
+	var ready := 0
+	for s in slots:
+		if int(s["peer"]) == 0:
+			continue
+		humans += 1
+		if bool(s["ready"]):
+			ready += 1
+	if humans > 0 and ready == humans:
+		_start_match()
+
+
+# ---------------- match lifecycle ----------------
+
+func _start_match() -> void:
+	if state != State.LOBBY or room != null:
+		return
+	var humans := _human_count()
+	if humans == 0:
+		return
+	var dawn := _build_team(0)
+	var dusk := _build_team(1)
+	room = NetRoom.new()
+	room.name = "Room"
+	room.server = self
+	room.config = config
+	room.sim_substeps = sim_substeps
+	room.dawn_lineup = dawn
+	room.dusk_lineup = dusk
+	room.finished.connect(_on_room_finished)
+	for slot in MAX_SLOTS:
+		if int(slots[slot]["peer"]) != 0:
+			room.human_slots[slot] = true
+	state = State.PLAYING
+	matches_played += 1
+	_match_start_ms = Time.get_ticks_msec()
+	add_child(room)
+	var dawn_ids: Array = []
+	var dusk_ids: Array = []
+	for d in dawn:
+		dawn_ids.append(_roster_index(d))
+	for d in dusk:
+		dusk_ids.append(_roster_index(d))
+	_broadcast(NetProtocol.encode_match_start(0, dawn_ids, dusk_ids), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+	print("SERVER match start #%d humans=%d dawn=%s dusk=%s" %
+			[matches_played, humans, str(dawn_ids), str(dusk_ids)])
+	match_started.emit()
+
+
+## Five unique heroes per team; human picks first, bots fill the rest. A missing pick becomes
+## a random free hero for that team (the player still controls it).
+func _build_team(team: int) -> Array[HeroData]:
+	var used := {}
+	var out: Array[HeroData] = []
+	for s in TEAM_SIZE:
+		var slot := team * TEAM_SIZE + s
+		var d: HeroData = null
+		var pick := int(slots[slot]["pick"])
+		if int(slots[slot]["peer"]) != 0 and pick >= 0 and pick < roster.size() and not used.has(pick):
+			d = roster[pick]
+		if d == null:
+			var idx := _random_free_index(used)
+			if idx >= 0:
+				d = roster[idx]
+		if d == null:
+			d = roster[0]
+		for i in roster.size():
+			if roster[i] == d:
+				used[i] = true
+				break
+		out.append(d)
+	return out
+
+
+func _random_free_index(used: Dictionary) -> int:
+	var free: Array = []
+	for i in roster.size():
+		if not used.has(i):
+			free.append(i)
+	if free.is_empty():
+		return -1
+	return int(free[randi() % free.size()])
+
+
+func _random_free_hero(slot: int, avoid := -1) -> int:
+	var team := _team_of(slot)
+	var used := _team_picks(team)
+	if avoid >= 0:
+		used[avoid] = true
+	var free: Array = []
+	for i in roster.size():
+		if not used.has(i):
+			free.append(i)
+	if free.is_empty():
+		return 255
+	return int(free[randi() % free.size()])
+
+
+func _team_picks(team: int) -> Dictionary:
+	var out := {}
+	for s in TEAM_SIZE:
+		var slot := team * TEAM_SIZE + s
+		if int(slots[slot]["peer"]) == 0:
+			continue
+		var p := int(slots[slot]["pick"])
+		if p >= 0 and p < roster.size():
+			out[p] = true
+	return out
+
+
+func _pick_taken(slot: int, pick: int) -> bool:
+	var team := _team_of(slot)
+	for s in TEAM_SIZE:
+		var other := team * TEAM_SIZE + s
+		if other == slot or int(slots[other]["peer"]) == 0:
+			continue
+		if int(slots[other]["pick"]) == pick:
+			return true
+	return false
+
+
+func _team_of(slot: int) -> int:
+	return 0 if slot < TEAM_SIZE else 1
+
+
+func _on_room_finished(winner: int, reason: String) -> void:
+	if state != State.PLAYING:
+		return
+	state = State.POST_MATCH
+	_post_timer = POST_MATCH_DELAY
+	var secs := (Time.get_ticks_msec() - _match_start_ms) / 1000.0
+	last_match_summary = "match #%d over in %.1fs winner=%s reason=\"%s\"" % [
+		matches_played, secs, _team_name(winner), reason]
+	print("SERVER " + last_match_summary + " -> lobby in %ds" % int(POST_MATCH_DELAY))
+	match_finished.emit(winner, reason)
+
+
+func _return_to_lobby() -> void:
+	if room != null:
+		room.queue_free()
+		room = null
+	state = State.LOBBY
+	for i in MAX_SLOTS:
+		slots[i]["ready"] = false
+		slots[i]["pick"] = 255
+		if int(slots[i]["peer"]) == 0:
+			slots[i]["name"] = ""
+	print("SERVER back to lobby (%d online)" % peers.size())
+	_broadcast_lobby()
+
+
+# ---------------- packets out ----------------
+
+func broadcast(bytes: PackedByteArray, mode: int) -> void:
+	for pid in peers.keys():
+		_send(int(pid), bytes, mode)
+
+
+func _send(peer_id: int, bytes: PackedByteArray, mode: int) -> void:
+	if api == null or not peers.has(peer_id):
+		return
+	_send_raw(peer_id, bytes, mode)
+
+
+func _send_raw(peer_id: int, bytes: PackedByteArray, mode: int) -> void:
+	if api == null or peer == null:
+		return
+	# ENet logs "max channels: 0" when a peer vanished between poll() and send.
+	var ep := peer.get_peer(peer_id)
+	if ep == null or ep.get_state() != ENetPacketPeer.STATE_CONNECTED:
+		return
+	var err := api.send_bytes(bytes, peer_id, mode)
+	if err != OK:
+		print("SEND_FAIL peer=%d mode=%d err=%s state=%d" % [peer_id, mode, error_string(err), ep.get_state()])
+	if err == OK:
+		bytes_sent += bytes.size()
+		packets_sent += 1
+	else:
+		send_errors += 1
+
+
+func _welcome_packet(slot: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(5)
+	b.encode_u8(0, MSG_WELCOME)
+	b.encode_u8(1, NetProtocol.EVENT_VERSION)
+	b.encode_u8(2, slot)
+	b.encode_u8(3, slot)
+	b.encode_u8(4, 1 if slot == 0 else 0)
+	return b
+
+
+func _reject_packet(code: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(3)
+	b.encode_u8(0, MSG_REJECT)
+	b.encode_u8(1, NetProtocol.EVENT_VERSION)
+	b.encode_u8(2, code)
+	return b
+
+
+func _lobby_packet() -> PackedByteArray:
+	var b := PackedByteArray()
+	b.append(MSG_LOBBY)
+	b.append(NetProtocol.EVENT_VERSION)
+	b.append(MAX_SLOTS)
+	for slot in MAX_SLOTS:
+		var e: Dictionary = slots[slot]
+		var is_bot := 1 if int(e["peer"]) == 0 else 0
+		b.append(slot)
+		b.append(0 if slot < TEAM_SIZE else 1)
+		b.append(1 if bool(e["ready"]) else 0)
+		b.append(int(e["pick"]) if not is_bot else 255)
+		b.append(is_bot)
+		var nm := "BOT" if is_bot == 1 else str(e["name"])
+		var raw := nm.to_utf8_buffer()
+		var n := mini(raw.size(), MAX_NAME_LEN)
+		b.append(n)
+		for i in n:
+			b.append(raw[i])
+	return b
+
+
+func _broadcast_lobby() -> void:
+	if state != State.LOBBY:
+		return
+	_broadcast(_lobby_packet(), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+
+
+func _broadcast(bytes: PackedByteArray, mode: int) -> void:
+	broadcast(bytes, mode)
+
+
+# ---------------- helpers ----------------
+
+func _sanitize_name(name: String) -> String:
+	var s := name.replace("\n", " ").replace("\r", " ").replace("\t", " ").strip_edges()
+	if s.length() > MAX_NAME_LEN:
+		s = s.substr(0, MAX_NAME_LEN)
+	return s
+
+
+func _roster_index(d: HeroData) -> int:
+	if d == null:
+		return 255
+	for i in roster.size():
+		var rd: HeroData = roster[i]
+		if rd == d or (rd != null and rd.id == d.id):
+			return i
+	return 0
+
+
+func _hero_name(index: int) -> String:
+	if index >= 0 and index < roster.size():
+		var d: HeroData = roster[index]
+		if d != null:
+			return str(d.id)
+	return "?"
+
+
+func _team_name(team: int) -> String:
+	if team == 0:
+		return "DAWN"
+	if team == 1:
+		return "DUSK"
+	return "NONE"
+
+
+func state_name() -> String:
+	match state:
+		State.LOBBY:
+			return "LOBBY"
+		State.PLAYING:
+			return "PLAYING"
+		State.POST_MATCH:
+			return "POST_MATCH"
+	return "?"
+
+
+func stats() -> Dictionary:
+	var tick := 0
+	var entities := 0
+	var snap_kb := 0.0
+	if room != null and room.arena != null:
+		tick = room.arena.net_tick
+		entities = room.arena.units.size()
+		snap_kb = room.last_snapshot_bytes / 1024.0
+	return {
+		"state": state_name(),
+		"players": peers.size(),
+		"slots": _human_count(),
+		"tick": tick,
+		"entities": entities,
+		"snapshot_kb": snap_kb,
+		"bytes_sent": bytes_sent,
+		"packets_sent": packets_sent,
+		"send_errors": send_errors,
+		"matches": matches_played,
+	}
