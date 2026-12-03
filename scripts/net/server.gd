@@ -67,6 +67,10 @@ var _post_timer := 0.0
 var _match_start_ms := 0
 ## peer_id -> unix ms at which a rejected peer is disconnected (lets the REJECT flush first).
 var _kick_at := {}
+## Peers accepted during POST_MATCH whose WELCOME/LOBBY is deferred until the next lobby.
+var _pending_welcome := {}
+## Peers that already received WELCOME in this connection (avoids a duplicate on late HELLO).
+var _welcomed := {}
 
 
 func _ready() -> void:
@@ -125,8 +129,9 @@ func shutdown() -> void:
 # ---------------- connection / slot management ----------------
 
 func _on_peer_connected(id: int) -> void:
-	if state != State.LOBBY:
-		# MVP: only lobby-stage joins. Say why, then drop the peer after the REJECT flushes.
+	if state == State.PLAYING:
+		# Only a running match rejects new peers; the 5s post-match window accepts them into
+		# the next lobby (they are held until the room finishes and LOBBY is re-broadcast).
 		_send_raw(id, _reject_packet(REJECT_RUNNING), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
 		_kick_deferred(id)
 		return
@@ -135,32 +140,44 @@ func _on_peer_connected(id: int) -> void:
 		_send_raw(id, _reject_packet(REJECT_FULL), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
 		_kick_deferred(id)
 		return
+	_claim_slot(slot, id)
+	if state == State.POST_MATCH:
+		_pending_welcome[id] = true
+		print("SERVER join peer=%d slot=%d (%d online) deferred until lobby" % [id, slot, peers.size()])
+		return
+	print("SERVER join peer=%d slot=%d (%d online)" % [id, slot, peers.size()])
+	_broadcast_lobby()
+
+
+func _claim_slot(slot: int, id: int) -> void:
 	slots[slot]["peer"] = id
 	slots[slot]["name"] = "Player %d" % (slot + 1)
 	slots[slot]["pick"] = 255
 	slots[slot]["ready"] = false
 	peers[id] = slot
 	clients_ever += 1
-	print("SERVER join peer=%d slot=%d (%d online)" % [id, slot, peers.size()])
-	_broadcast_lobby()
 
 
 func _on_peer_disconnected(id: int) -> void:
 	_kick_at.erase(id)
+	_pending_welcome.erase(id)
+	_welcomed.erase(id)
 	if not peers.has(id):
 		return
 	var slot := int(peers[id])
 	peers.erase(id)
 	print("SERVER leave peer=%d slot=%d (%d online) state=%s" % [id, slot, peers.size(), state_name()])
-	if state == State.LOBBY:
-		_clear_slot(slot)
-		_broadcast_lobby()
-	else:
+	if state == State.PLAYING:
 		# Keep the slot reserved for the match, but let a bot drive the hero now.
 		slots[slot]["peer"] = 0
 		slots[slot]["ready"] = false
 		if room != null:
 			room.release_slot(slot)
+	else:
+		# Lobby or post-match: the slot is free for the next connection immediately.
+		_clear_slot(slot)
+		if state == State.LOBBY:
+			_broadcast_lobby()
 
 
 func _kick_deferred(id: int) -> void:
@@ -282,8 +299,17 @@ func _handle_hello(slot: int, bytes: PackedByteArray) -> void:
 	if name != "":
 		slots[slot]["name"] = name
 	print("SERVER hello slot=%d name=\"%s\"" % [slot, slots[slot]["name"]])
-	_send(int(slots[slot]["peer"]), _welcome_packet(slot), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+	_welcome(slot)
 	_broadcast_lobby()
+
+
+## Sends WELCOME once per connection, and only while in LOBBY (post-match joins are deferred).
+func _welcome(slot: int) -> void:
+	var pid := int(slots[slot]["peer"])
+	if pid == 0 or not peers.has(pid) or state != State.LOBBY or _welcomed.has(pid):
+		return
+	_welcomed[pid] = true
+	_send_raw(pid, _welcome_packet(slot), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
 
 
 func _handle_pick(slot: int, bytes: PackedByteArray) -> void:
@@ -459,6 +485,9 @@ func _on_room_finished(winner: int, reason: String) -> void:
 		return
 	state = State.POST_MATCH
 	_post_timer = POST_MATCH_DELAY
+	# The 5s window is effectively the next lobby: clear the finished match's picks/readies so
+	# any peer that connects now can take a free slot and join immediately.
+	_reset_lobby_slots()
 	var secs := (Time.get_ticks_msec() - _match_start_ms) / 1000.0
 	last_match_summary = "match #%d over in %.1fs winner=%s reason=\"%s\"" % [
 		matches_played, secs, _team_name(winner), reason]
@@ -471,13 +500,23 @@ func _return_to_lobby() -> void:
 		room.queue_free()
 		room = null
 	state = State.LOBBY
+	_reset_lobby_slots()
+	# Peers that connected during the post-match window now get their WELCOME and the LOBBY.
+	for pid in _pending_welcome.keys():
+		var id := int(pid)
+		if peers.has(id):
+			_welcome(int(peers[id]))
+	_pending_welcome.clear()
+	print("SERVER back to lobby (%d online)" % peers.size())
+	_broadcast_lobby()
+
+
+func _reset_lobby_slots() -> void:
 	for i in MAX_SLOTS:
 		slots[i]["ready"] = false
 		slots[i]["pick"] = 255
 		if int(slots[i]["peer"]) == 0:
 			slots[i]["name"] = ""
-	print("SERVER back to lobby (%d online)" % peers.size())
-	_broadcast_lobby()
 
 
 # ---------------- packets out ----------------

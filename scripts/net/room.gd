@@ -23,6 +23,11 @@ class TrackedArena extends Arena:
 			room_ref._note_death(u, killer)
 		super.on_unit_died(u, killer)
 
+	func on_cast(h: Hero, ab: AbilityData) -> void:
+		if room_ref != null:
+			room_ref._note_cast(h, ab)
+		super.on_cast(h, ab)
+
 
 var server: GameServer
 var config: MatchConfig
@@ -39,6 +44,7 @@ var net_slot := {}
 var last_snapshot_bytes := 0
 var snapshots_sent := 0
 var kills_sent := 0
+var casts_sent := 0
 
 var _cmds := {}
 var _finished := false
@@ -153,6 +159,21 @@ func _finish_match() -> void:
 	_finished = true
 	if server != null:
 		server.broadcast(NetProtocol.encode_match_over(arena.winner, arena.end_reason), RELIABLE)
-	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d" %
-			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, kills_sent])
+	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d kills=%d casts=%d dbg=%s" %
+			[arena.winner, arena.end_reason, arena.net_tick, snapshots_sent, kills_sent, casts_sent, str(arena.dbg)])
 	finished.emit(arena.winner, arena.end_reason)
+
+
+## CAST_FX (0x12): a reliable one-shot effect at the caster's position. The payload has no
+## direction/aim, so the client plays an impact ring; x/y are quantized world pixels.
+func _note_cast(h: Hero, ab: AbilityData) -> void:
+	if _finished or server == null or h == null:
+		return
+	var slot := 0
+	if h.data != null and ab != null:
+		var idx := h.data.abilities.find(ab)
+		if idx >= 0:
+			slot = idx
+	var q := NetCommands.quantize_pos(h.position)
+	casts_sent += 1
+	server.broadcast(NetProtocol.encode_cast_fx(h.net_id, slot, q.x, q.y), RELIABLE)
