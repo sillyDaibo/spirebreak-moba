@@ -55,6 +55,124 @@ const FLAG_STUNNED := 2
 const FLAG_RECALLING := 4
 const FLAG_ATTACKING := 8
 
+## Lobby / reconnect opcodes (section 7). RESUME is client -> server, WELCOME and the
+## RESUME_* replies are server -> client. WELCOME keeps the first five bytes of the old
+## layout and appends the per-connection session token.
+const LOBBY_MSG_HELLO := 0x20
+const LOBBY_MSG_PICK := 0x21
+const LOBBY_MSG_READY := 0x22
+const LOBBY_MSG_START := 0x23
+const LOBBY_MSG_RESUME := 0x24
+const LOBBY_MSG_WELCOME := 0x30
+const LOBBY_MSG_LOBBY := 0x31
+const LOBBY_MSG_REJECT := 0x32
+const LOBBY_MSG_RESUME_OK := 0x34
+const LOBBY_MSG_RESUME_FAIL := 0x35
+
+## RESUME_FAIL.code
+const RESUME_FAIL_UNKNOWN := 1
+const RESUME_FAIL_EXPIRED := 2
+
+
+# ---------------- lobby + reconnect messages ----------------
+
+## WELCOME: u8 player_id, u8 slot, u8 is_host, u32 token.
+static func encode_welcome(player_id: int, slot: int, is_host: bool, token: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(9)
+	b.encode_u8(0, LOBBY_MSG_WELCOME)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u8(2, clampi(player_id, 0, 255))
+	b.encode_u8(3, clampi(slot, 0, 255))
+	b.encode_u8(4, 1 if is_host else 0)
+	b.encode_u32(5, token & 0xFFFFFFFF)
+	return b
+
+
+## Returns {player_id, slot, is_host, token} or null. A 5-byte packet is the pre-reconnect
+## WELCOME layout and decodes with token 0; 6..8 bytes are a truncated new packet.
+static func decode_welcome(bytes: PackedByteArray, offset := 0) -> Variant:
+	if not _lobby_header_ok(bytes, offset, LOBBY_MSG_WELCOME):
+		return null
+	if offset + 9 <= bytes.size():
+		return {
+			"player_id": bytes.decode_u8(offset + 2),
+			"slot": bytes.decode_u8(offset + 3),
+			"is_host": bytes.decode_u8(offset + 4) != 0,
+			"token": bytes.decode_u32(offset + 5),
+		}
+	if offset + 5 == bytes.size():
+		return {
+			"player_id": bytes.decode_u8(offset + 2),
+			"slot": bytes.decode_u8(offset + 3),
+			"is_host": bytes.decode_u8(offset + 4) != 0,
+			"token": 0,
+		}
+	return null
+
+
+## RESUME: u32 token.
+static func encode_resume(token: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(6)
+	b.encode_u8(0, LOBBY_MSG_RESUME)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u32(2, token & 0xFFFFFFFF)
+	return b
+
+
+## Returns {"token": int} or null.
+static func decode_resume(bytes: PackedByteArray, offset := 0) -> Variant:
+	if not _lobby_header_ok(bytes, offset, LOBBY_MSG_RESUME) or offset + 6 > bytes.size():
+		return null
+	return {"token": bytes.decode_u32(offset + 2)}
+
+
+## RESUME_OK: u8 slot, u8 team, u32 token.
+static func encode_resume_ok(slot: int, team: int, token: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(8)
+	b.encode_u8(0, LOBBY_MSG_RESUME_OK)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u8(2, clampi(slot, 0, 255))
+	b.encode_u8(3, clampi(team, 0, 255))
+	b.encode_u32(4, token & 0xFFFFFFFF)
+	return b
+
+
+## Returns {slot, team, token} or null.
+static func decode_resume_ok(bytes: PackedByteArray, offset := 0) -> Variant:
+	if not _lobby_header_ok(bytes, offset, LOBBY_MSG_RESUME_OK) or offset + 8 > bytes.size():
+		return null
+	return {
+		"slot": bytes.decode_u8(offset + 2),
+		"team": bytes.decode_u8(offset + 3),
+		"token": bytes.decode_u32(offset + 4),
+	}
+
+
+## RESUME_FAIL: u8 code (1 unknown, 2 expired).
+static func encode_resume_fail(code: int) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(3)
+	b.encode_u8(0, LOBBY_MSG_RESUME_FAIL)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u8(2, clampi(code, 0, 255))
+	return b
+
+
+## Returns {"code": int} or null.
+static func decode_resume_fail(bytes: PackedByteArray, offset := 0) -> Variant:
+	if not _lobby_header_ok(bytes, offset, LOBBY_MSG_RESUME_FAIL) or offset + 3 > bytes.size():
+		return null
+	return {"code": bytes.decode_u8(offset + 2)}
+
+
+static func _lobby_header_ok(bytes: PackedByteArray, offset: int, type: int) -> bool:
+	return offset >= 0 and bytes.size() >= offset + 2 \
+			and bytes.decode_u8(offset) == type \
+			and bytes.decode_u8(offset + 1) == EVENT_VERSION
+
 
 # ---------------- commands ----------------
 

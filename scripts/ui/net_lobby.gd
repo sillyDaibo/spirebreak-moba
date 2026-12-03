@@ -34,6 +34,11 @@ func _bind_client() -> void:
 		_on_connected()
 	elif client.connecting:
 		status.text = "Connecting to %s:%d..." % [client.host, client.port]
+	elif client.resume_fail_code != 0:
+		status.text = "Reconnect failed (%s) — join a lobby when the match ends" % {
+			1: "unknown session", 2: "session expired", 3: "timed out",
+		}.get(client.resume_fail_code, "code %d" % client.resume_fail_code)
+		connect_btn.disabled = false
 
 
 func _wire_signals() -> void:

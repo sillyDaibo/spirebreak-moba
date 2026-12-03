@@ -12,6 +12,7 @@ func _initialize() -> void:
 	_test_command_batch()
 	_test_snapshot()
 	_test_events()
+	_test_lobby_messages()
 	_test_invalid_packets()
 	_test_validation_and_helpers()
 	if _fail == 0:
@@ -214,6 +215,71 @@ func _test_events() -> void:
 	_check_eq(NetProtocol.decode_shot(NetProtocol.encode_impact(1, 0, 0, 0, 0)), null, "SHOT rejects IMPACT")
 	_check_eq(NetProtocol.decode_impact(NetProtocol.encode_shot(1, 0, 0, 0, 0)), null, "IMPACT rejects SHOT")
 	_check_eq(NetProtocol.event_type(_bytes([0x99, 1])), -1, "unknown event type")
+
+
+func _test_lobby_messages() -> void:
+	var w := NetProtocol.encode_welcome(3, 3, false, 0xDEADBEEF)
+	_check_eq(w.size(), 9, "WELCOME size")
+	_check_eq(w.decode_u8(0), NetProtocol.LOBBY_MSG_WELCOME, "WELCOME type")
+	_check_eq(NetProtocol.decode_welcome(w), {
+		"player_id": 3, "slot": 3, "is_host": false, "token": 0xDEADBEEF,
+	}, "WELCOME roundtrip")
+	var w_host := NetProtocol.encode_welcome(0, 0, true, 0xFFFFFFFF)
+	_check_eq(NetProtocol.decode_welcome(w_host), {
+		"player_id": 0, "slot": 0, "is_host": true, "token": 0xFFFFFFFF,
+	}, "WELCOME host + max token")
+	var w_zero := NetProtocol.encode_welcome(255, 255, false, 0)
+	_check_eq(NetProtocol.decode_welcome(w_zero), {
+		"player_id": 255, "slot": 255, "is_host": false, "token": 0,
+	}, "WELCOME bounds")
+	var w_bad := w.duplicate()
+	w_bad[1] = 2
+	_check_eq(NetProtocol.decode_welcome(w_bad), null, "WELCOME bad version")
+	var w_legacy := NetProtocol.encode_welcome(4, 4, false, 0)
+	w_legacy.resize(5)
+	_check_eq(NetProtocol.decode_welcome(w_legacy), {
+		"player_id": 4, "slot": 4, "is_host": false, "token": 0,
+	}, "WELCOME legacy 5-byte layout")
+	for cut in [1, 6, 8]:
+		var w_trunc := w.duplicate()
+		w_trunc.resize(cut)
+		_check_eq(NetProtocol.decode_welcome(w_trunc), null, "WELCOME truncated at %d" % cut)
+
+	var r := NetProtocol.encode_resume(0xDEADBEEF)
+	_check_eq(r.size(), 6, "RESUME size")
+	_check_eq(NetProtocol.decode_resume(r), {"token": 0xDEADBEEF}, "RESUME roundtrip")
+	_check_eq(NetProtocol.decode_resume(NetProtocol.encode_resume(0)), {"token": 0}, "RESUME zero")
+	_check_eq(NetProtocol.decode_resume(NetProtocol.encode_resume(0xFFFFFFFF)), {"token": 0xFFFFFFFF}, "RESUME max")
+	var r_bad := r.duplicate()
+	r_bad[1] = 9
+	_check_eq(NetProtocol.decode_resume(r_bad), null, "RESUME bad version")
+	for cut in [2, 5]:
+		var r_trunc := r.duplicate()
+		r_trunc.resize(cut)
+		_check_eq(NetProtocol.decode_resume(r_trunc), null, "RESUME truncated at %d" % cut)
+
+	var ok := NetProtocol.encode_resume_ok(7, 1, 0x01020304)
+	_check_eq(ok.size(), 8, "RESUME_OK size")
+	_check_eq(NetProtocol.decode_resume_ok(ok), {"slot": 7, "team": 1, "token": 0x01020304}, "RESUME_OK roundtrip")
+	var ok_bad := ok.duplicate()
+	ok_bad[1] = 0
+	_check_eq(NetProtocol.decode_resume_ok(ok_bad), null, "RESUME_OK bad version")
+	var ok_trunc := ok.duplicate()
+	ok_trunc.resize(7)
+	_check_eq(NetProtocol.decode_resume_ok(ok_trunc), null, "RESUME_OK truncated")
+
+	for code in [NetProtocol.RESUME_FAIL_UNKNOWN, NetProtocol.RESUME_FAIL_EXPIRED, 255]:
+		var f := NetProtocol.encode_resume_fail(code)
+		_check_eq(f.size(), 3, "RESUME_FAIL size code=%d" % code)
+		_check_eq(NetProtocol.decode_resume_fail(f), {"code": code}, "RESUME_FAIL roundtrip code=%d" % code)
+	var f_bad := NetProtocol.encode_resume_fail(1)
+	f_bad[1] = 2
+	_check_eq(NetProtocol.decode_resume_fail(f_bad), null, "RESUME_FAIL bad version")
+	var f_trunc := NetProtocol.encode_resume_fail(1)
+	f_trunc.resize(2)
+	_check_eq(NetProtocol.decode_resume_fail(f_trunc), null, "RESUME_FAIL truncated")
+	_check_eq(NetProtocol.decode_resume_ok(NetProtocol.encode_resume_fail(1)), null, "RESUME_OK rejects FAIL")
+	_check_eq(NetProtocol.decode_resume(NetProtocol.encode_resume_ok(0, 0, 0)), null, "RESUME rejects OK")
 
 
 func _test_invalid_packets() -> void:

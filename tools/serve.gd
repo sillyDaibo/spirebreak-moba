@@ -10,6 +10,9 @@ extends SceneTree
 ##   speed=1        Arena simulation substeps (debug fast-forward; 1 = real time)
 ##   duration=0     quit after N seconds (0 = run forever; useful for measurements)
 ##   latency_ms=0   artificial link latency (test only; commands and snapshots are delayed)
+##   grace=30       seconds a disconnected player may RESUME its slot (0 = no reconnect)
+##   tiebreak=0     test-only: override config.tiebreak_time (seconds; 0 = keep config)
+##   sudden_death=0 test-only: override config.sudden_death_time (0 = keep config)
 ##
 ## Every 5 s it prints tick, players, room state, traffic, snapshot size, tick cost, RSS and CPU.
 
@@ -20,6 +23,9 @@ var opts := {
 	"duration": "0",
 	"report": "5",
 	"latency_ms": "0",
+	"grace": "30",
+	"tiebreak": "0",
+	"sudden_death": "0",
 }
 
 var server: GameServer
@@ -27,6 +33,9 @@ var started_ms := 0
 var last_report_ms := 0
 var last_cpu_s := 0.0
 var last_cpu_ms := 0
+var _overrides_applied := false
+var _tiebreak := 0.0
+var _sudden_death := 0.0
 
 
 func _initialize() -> void:
@@ -42,17 +51,27 @@ func _initialize() -> void:
 	server.server_name = str(opts["name"])
 	server.sim_substeps = maxi(1, int(opts["speed"]))
 	server.latency_ms = maxi(0, int(opts["latency_ms"]))
+	server.reconnect_grace = maxf(0.0, float(opts["grace"]))
+	_tiebreak = float(opts["tiebreak"])
+	_sudden_death = float(opts["sudden_death"])
 	root.add_child(server)
 
 	started_ms = Time.get_ticks_msec()
 	last_report_ms = started_ms
 	last_cpu_s = _cpu_seconds()
 	last_cpu_ms = started_ms
-	print("SERVE options port=%s name=%s speed=%s duration=%s latency_ms=%s" %
-			[opts["port"], opts["name"], opts["speed"], opts["duration"], opts["latency_ms"]])
+	print("SERVE options port=%s name=%s speed=%s duration=%s latency_ms=%s grace=%s" %
+			[opts["port"], opts["name"], opts["speed"], opts["duration"], opts["latency_ms"],
+			opts["grace"]])
 
 
 func _process(_delta: float) -> bool:
+	if not _overrides_applied and server != null and server.config != null:
+		_overrides_applied = true
+		if _tiebreak > 0.0:
+			server.config.tiebreak_time = _tiebreak
+		if _sudden_death > 0.0:
+			server.config.sudden_death_time = _sudden_death
 	var now := Time.get_ticks_msec()
 	var duration := float(opts["duration"])
 	if duration > 0.0 and (now - started_ms) / 1000.0 >= duration:
@@ -76,10 +95,11 @@ func _print_stats(now: int) -> void:
 	last_cpu_ms = now
 	var cpu_core := cpu_delta / maxf(wall_delta, 0.001)
 	var tick_ms := Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0
-	print("SERVE t=%.1fs tick=%d state=%s players=%d slots=%d entities=%d snap=%.1fKB sent=%dB/%dpkt err=%d matches=%d tick_ms=%.2f rss=%.1fMB cpu=%.2fcore" % [
+	print("SERVE t=%.1fs tick=%d state=%s players=%d slots=%d entities=%d snap=%.1fKB sent=%dB/%dpkt err=%d matches=%d resume=%d/%d tick_ms=%.2f rss=%.1fMB cpu=%.2fcore" % [
 		elapsed, int(s["tick"]), s["state"], int(s["players"]), int(s["slots"]),
 		int(s["entities"]), float(s["snapshot_kb"]), int(s["bytes_sent"]), int(s["packets_sent"]),
-		int(s["send_errors"]), int(s["matches"]), tick_ms, _rss_mb(), cpu_core])
+		int(s["send_errors"]), int(s["matches"]), int(s["resume_ok"]), int(s["resume_fail"]),
+		tick_ms, _rss_mb(), cpu_core])
 
 
 func _rss_mb() -> float:

@@ -37,6 +37,7 @@ func _ready() -> void:
 	client.impact_fx.connect(_on_impact_fx)
 	client.inventory_updated.connect(_on_inventory)
 	client.lobby_updated.connect(_on_lobby_updated)
+	client.resume_failed.connect(_on_resume_failed)
 
 
 func _process(delta: float) -> void:
@@ -280,6 +281,26 @@ func _on_match_over(data: Dictionary) -> void:
 	arena.match_over.emit(arena.winner)
 	_post_timer = POST_MATCH_FALLBACK
 	print("net: MATCH_OVER winner=%d reason=%s" % [arena.winner, arena.end_reason])
+
+
+## Reconnect expired or was refused by the server: the match cannot be resumed, so drop the
+## stale Arena and return to the lobby with the reason recorded on the client.
+func _on_resume_failed(_code: int) -> void:
+	if not is_inside_tree():
+		return
+	if _leaving:
+		return
+	_leaving = true
+	_post_timer = -1.0
+	if arena != null and is_instance_valid(arena):
+		if get_tree().current_scene == arena:
+			get_tree().current_scene = null
+		arena.queue_free()
+	arena = null
+	local_net_id = 0
+	_pending_kills.clear()
+	_pending_inventory.clear()
+	get_tree().change_scene_to_file("res://scenes/net_lobby.tscn")
 
 
 ## CAST_FX: the server already resolved the hit, so the client only plays the shape.

@@ -14,6 +14,7 @@ extends SceneTree
 ##   quit_delay=2000 keep polling N ms after MATCH_OVER for a clean teardown, then exit
 ##   lobby_ms=0     leave after N ms if no match ever starts (lobby connect/disconnect test)
 ##   name=fake       HELLO name
+##   resume_token=0  skip HELLO and send RESUME with this u32 token (manual reconnect test)
 ##   timeout=2400    give up after N seconds
 ##   move_ms=50      command rate (20 Hz)
 ##
@@ -36,6 +37,7 @@ var opts := {
 	"start_delay": "2",
 	"quit_delay": "2000",
 	"lobby_ms": "0",
+	"resume_token": "0",
 }
 
 var api: SceneMultiplayer
@@ -47,6 +49,7 @@ var team := 0
 var pick := 255
 var requested_pick := 255
 var roster: Array = []
+var token := 0
 
 var hello_sent := false
 var pick_sent := false
@@ -177,7 +180,11 @@ func _on_connected() -> void:
 	status = "connected"
 	connect_ms = Time.get_ticks_msec() - connect_start_ms
 	print("FAKE connected in %dms" % connect_ms)
-	_send_hello()
+	var resume_token := int(opts["resume_token"])
+	if resume_token != 0:
+		_send_resume(resume_token)
+	else:
+		_send_hello()
 
 
 func _on_connection_failed() -> void:
@@ -249,6 +256,11 @@ func _send_start() -> void:
 	_send(b, RELIABLE)
 
 
+func _send_resume(resume_token: int) -> void:
+	print("FAKE sending RESUME token=%08x" % resume_token)
+	_send(NetProtocol.encode_resume(resume_token), RELIABLE)
+
+
 func _send(bytes: PackedByteArray, mode: int) -> void:
 	if api == null or status != "connected":
 		return
@@ -297,7 +309,7 @@ func _on_peer_packet(_id: int, packet: PackedByteArray) -> void:
 	# Tolerate a SceneMultiplayer NETWORK_COMMAND_RAW byte if it is still attached.
 	if bytes.decode_u8(0) == 0x03 and bytes.size() > 1:
 		var nxt := bytes.decode_u8(1)
-		if nxt == NetProtocol.SNAPSHOT_MAGIC or (nxt >= 0x10 and nxt <= 0x32):
+		if nxt == NetProtocol.SNAPSHOT_MAGIC or (nxt >= 0x10 and nxt <= 0x35):
 			bytes = bytes.slice(1)
 	var type := bytes.decode_u8(0)
 	if type == 0x30:
@@ -306,6 +318,10 @@ func _on_peer_packet(_id: int, packet: PackedByteArray) -> void:
 		_on_lobby(bytes)
 	elif type == 0x32:
 		_on_reject(bytes)
+	elif type == 0x34:
+		_on_resume_ok(bytes)
+	elif type == 0x35:
+		_on_resume_fail(bytes)
 	elif type == NetProtocol.EVENT_MATCH_START:
 		_on_match_start(bytes)
 	elif type == NetProtocol.EVENT_MATCH_OVER:
@@ -317,13 +333,15 @@ func _on_peer_packet(_id: int, packet: PackedByteArray) -> void:
 
 
 func _on_welcome(b: PackedByteArray) -> void:
-	if b.size() < 5:
+	var info = NetProtocol.decode_welcome(b)
+	if info == null:
 		return
-	slot = b.decode_u8(2)
+	slot = int(info["slot"])
 	team = 0 if slot < 5 else 1
+	token = int(info["token"])
 	connect_ms = Time.get_ticks_msec() - connect_start_ms
-	print("FAKE welcome slot=%d team=%s host=%d connect_ms=%d" %
-			[slot, "DAWN" if team == 0 else "DUSK", b.decode_u8(4), connect_ms])
+	print("FAKE welcome slot=%d team=%s host=%d token=%08x connect_ms=%d" %
+			[slot, "DAWN" if team == 0 else "DUSK", int(info["is_host"]), token, connect_ms])
 	_prepare_targets()
 	_send_pick()
 	if str(opts["auto"]) != "1":
@@ -332,6 +350,24 @@ func _on_welcome(b: PackedByteArray) -> void:
 		start_at_ms = Time.get_ticks_msec() + int(float(opts["start_delay"]) * 1000.0)
 	else:
 		ready_at_ms = Time.get_ticks_msec() + int(float(opts["ready_delay"]) * 1000.0)
+
+
+func _on_resume_ok(b: PackedByteArray) -> void:
+	var info = NetProtocol.decode_resume_ok(b)
+	if info == null:
+		return
+	slot = int(info["slot"])
+	team = int(info["team"])
+	token = int(info["token"])
+	match_started = true
+	print("FAKE RESUME_OK slot=%d team=%s token=%08x" %
+			[slot, "DAWN" if team == 0 else "DUSK", token])
+
+
+func _on_resume_fail(b: PackedByteArray) -> void:
+	var info = NetProtocol.decode_resume_fail(b)
+	var code := int(info["code"]) if info != null else 0
+	_fail("RESUME_FAIL code=%d" % code)
 
 
 ## Walk toward the enemy half of the lane. Map endpoints come from the lane markers so this
