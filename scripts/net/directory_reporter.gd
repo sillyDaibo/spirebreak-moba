@@ -13,6 +13,7 @@ extends Node
 
 const READY_PATH := "/internal/room-ready"
 const ROOM_PATH := "/internal/room"
+const RESULT_PATH := "/internal/result"
 const TIMEOUT_MS := 3000
 
 var server: GameServer = null
@@ -33,6 +34,11 @@ var _next_send_ms := 0
 var _ready_acked := false
 var _outage_warned := false
 var _response_bytes := PackedByteArray()
+## Queued match results, sent ahead of the next heartbeat so a room that is about to be
+## reaped still reports its MMR updates.
+var _results: Array[String] = []
+var _sending_result := false
+var _sent_result := ""
 
 
 func setup(srv: GameServer, url: String, shared_secret: String, id: String, port: int) -> void:
@@ -68,25 +74,43 @@ func _process(_delta: float) -> void:
 		_send(now)
 
 
+## Called from tools/serve.gd on match_finished. The body is sent before the next heartbeat.
+func queue_result(winner: int, players: Array, duration_s: int) -> void:
+	_results.append(JSON.stringify({
+		"room_id": room_id,
+		"secret": secret,
+		"winner": clampi(winner, 0, 1),
+		"duration_s": maxi(0, duration_s),
+		"players": players,
+	}))
+	_next_send_ms = 0
+
+
 func _send(now: int) -> void:
 	if _client == null:
 		_client = HTTPClient.new()
-	_path = ROOM_PATH if _ready_acked else READY_PATH
-	if _ready_acked:
-		_body = JSON.stringify({
-			"room_id": room_id,
-			"port": room_port,
-			"players": server.peers.size(),
-			"humans": server.human_count(),
-			"state": server.room_state_name(),
-			"secret": secret,
-		})
+	_sending_result = not _results.is_empty()
+	if _sending_result:
+		_path = RESULT_PATH
+		_sent_result = _results.pop_front()
+		_body = _sent_result
 	else:
-		_body = JSON.stringify({
-			"room_id": room_id,
-			"port": room_port,
-			"secret": secret,
-		})
+		_path = ROOM_PATH if _ready_acked else READY_PATH
+		if _ready_acked:
+			_body = JSON.stringify({
+				"room_id": room_id,
+				"port": room_port,
+				"players": server.peers.size(),
+				"humans": server.human_count(),
+				"state": server.room_state_name(),
+				"secret": secret,
+			})
+		else:
+			_body = JSON.stringify({
+				"room_id": room_id,
+				"port": room_port,
+				"secret": secret,
+			})
 	_response_bytes.clear()
 	var err := _client.connect_to_host(_host, _http_port)
 	if err != OK:
@@ -154,14 +178,38 @@ func _finish(now: int) -> void:
 	elif not ok:
 		_fail(now, "http %d" % code)
 		return
-	if ok:
+	if _sending_result:
+		_log_result()
+		_sending_result = false
+		_sent_result = ""
+	elif ok:
 		_outage_warned = false
 	_phase = 0
 	_client.close()
 	_next_send_ms = now + int(interval_s * 1000.0)
 
 
+## Parses the directory response so the room log carries the MMR deltas (ACCT line).
+func _log_result() -> void:
+	var text := _response_bytes.get_string_from_utf8()
+	var parsed = JSON.parse_string(text)
+	var updated := 0
+	var dup := false
+	var pairs: Array[String] = []
+	if typeof(parsed) == TYPE_DICTIONARY:
+		updated = int(parsed.get("updated", 0))
+		dup = bool(parsed.get("duplicate", false))
+		for row in parsed.get("mmr", []):
+			pairs.append("%s:%d->%d" % [str(row.get("key", "")),
+					int(row.get("before", 0)), int(row.get("after", 0))])
+	print("ACCT reported=%d duplicate=%s mmr=%s" % [updated, str(dup), " ".join(pairs)])
+
+
 func _fail(now: int, why: String) -> void:
+	if _sending_result and _sent_result != "":
+		_results.push_front(_sent_result)
+		_sent_result = ""
+	_sending_result = false
 	if not _outage_warned:
 		_outage_warned = true
 		push_warning("DIRREPORT directory unavailable (%s); room keeps running" % why)

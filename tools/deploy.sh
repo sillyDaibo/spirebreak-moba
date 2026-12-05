@@ -203,6 +203,12 @@ ssh_run "set -e
 		echo 'kept existing $DIR_ENV_FILE'
 	fi"
 
+# Accounts, MMR and history. Never delete this directory: it is the only copy of the data
+# on the host (systemd StateDirectory creates it if missing, deploy.sh only ensures it).
+log "ensuring directory state dir (/var/lib/spirebreak)"
+ssh_run "mkdir -p /var/lib/spirebreak && chmod 700 /var/lib/spirebreak"
+ssh_run "if [ -s /var/lib/spirebreak/directory.json ]; then echo 'kept existing /var/lib/spirebreak/directory.json'; else echo 'no directory.json yet (fresh database)'; fi"
+
 has_serve="$(ssh_run "test -f '$APP_DIR/tools/serve.gd' && echo yes || echo no")"
 has_directory="$(ssh_run "test -f '$APP_DIR/tools/directory.gd' && echo yes || echo no")"
 if [ "$DO_RESTART" -eq 0 ]; then

@@ -106,6 +106,9 @@ var send_errors := 0
 var clients_ever := 0
 var matches_played := 0
 var last_match_summary := ""
+## Result of the most recent finished match, read by tools/serve.gd before the report.
+var last_result_players: Array = []
+var last_match_duration_s := 0
 
 var _post_timer := 0.0
 var _match_start_ms := 0
@@ -120,6 +123,7 @@ var _welcomed := {}
 ## JOIN bookkeeping: peer_id -> validated team / client id, and the last moment a peer may
 ## wait for a free slot in its reserved half before it is rejected as FULL.
 var _join_team := {}
+var _join_key := {}
 var _join_deadline := {}
 var _hello_seen := {}
 var tickets_ok := 0
@@ -134,7 +138,7 @@ func _ready() -> void:
 	roster = config.roster if config != null else []
 	for i in MAX_SLOTS:
 		slots.append({"peer": 0, "name": "", "pick": 255, "ready": false,
-				"token": 0, "disconnected_at": 0})
+				"token": 0, "disconnected_at": 0, "key": ""})
 	_setup_transport()
 
 
@@ -229,6 +233,7 @@ func _claim_slot(slot: int, id: int) -> void:
 	slots[slot]["ready"] = false
 	slots[slot]["token"] = 0
 	slots[slot]["disconnected_at"] = 0
+	slots[slot]["key"] = ""
 	peers[id] = slot
 	clients_ever += 1
 	if state == State.LOBBY and _first_human_ms == 0:
@@ -293,6 +298,7 @@ func _clear_slot(slot: int) -> void:
 	slots[slot]["pick"] = 255
 	slots[slot]["ready"] = false
 	slots[slot]["disconnected_at"] = 0
+	slots[slot]["key"] = ""
 
 
 func _forget_token(slot: int) -> void:
@@ -494,8 +500,9 @@ func _handle_join(id: int, bytes: PackedByteArray) -> void:
 		return
 	tickets_ok += 1
 	_join_team[id] = int(res["team"])
+	_join_key[id] = str(res["client_id"])
 	_join_deadline[id] = Time.get_ticks_msec() + JOIN_WAIT_MS
-	print("SERVER join ticket peer=%d team=%d client=%s room=%s" %
+	print("SERVER join ticket peer=%d team=%d key=%s room=%s" %
 			[id, int(res["team"]), str(res["client_id"]), room_id])
 	_try_assign_team(id)
 
@@ -638,8 +645,10 @@ func _handle_hello(slot: int, bytes: PackedByteArray) -> void:
 		var token := _new_token()
 		slots[slot]["token"] = token
 		tokens[token] = slot
-	print("SERVER hello slot=%d name=\"%s\" token=%08x" %
-			[slot, slots[slot]["name"], int(slots[slot]["token"])])
+	if _join_key.has(pid):
+		slots[slot]["key"] = str(_join_key[pid])
+	print("SERVER hello slot=%d name=\"%s\" token=%08x key=%s" %
+			[slot, slots[slot]["name"], int(slots[slot]["token"]), str(slots[slot]["key"])])
 	_welcome(slot)
 	_broadcast_lobby()
 
@@ -942,8 +951,21 @@ func _on_room_finished(winner: int, reason: String) -> void:
 	var secs := (Time.get_ticks_msec() - _match_start_ms) / 1000.0
 	last_match_summary = "match #%d over in %.1fs winner=%s reason=\"%s\"" % [
 		matches_played, secs, _team_name(winner), reason]
+	last_match_duration_s = int(round(secs))
+	last_result_players.clear()
+	for slot in MAX_SLOTS:
+		var key := str(slots[slot].get("key", ""))
+		if key != "":
+			last_result_players.append({"key": key, "team": _team_of(slot)})
 	print("SERVER " + last_match_summary + " -> lobby in %ds" % int(POST_MATCH_DELAY))
+	print("ACCT result players=%d keys=%s" %
+			[last_result_players.size(), str(last_result_players)])
 	match_finished.emit(winner, reason)
+	# The report handler runs synchronously in the emit; the finished match's identities must
+	# not leak into the next match in this room.
+	for slot in MAX_SLOTS:
+		slots[slot]["key"] = ""
+	_join_key.clear()
 
 
 func _return_to_lobby() -> void:
