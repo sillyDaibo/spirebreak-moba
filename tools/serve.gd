@@ -13,6 +13,12 @@ extends SceneTree
 ##   grace=30       seconds a disconnected player may RESUME its slot (0 = no reconnect)
 ##   tiebreak=0     test-only: override config.tiebreak_time (seconds; 0 = keep config)
 ##   sudden_death=0 test-only: override config.sudden_death_time (0 = keep config)
+##   room_id=...    directory room id (reported back with every heartbeat)
+##   directory_url=http://127.0.0.1:8088  enable directory heartbeats (off when empty)
+##   secret=...     shared secret for the directory /internal/* endpoints
+##   expected_players=0  quick match: auto-start at N humans (0 = manual start)
+##   autostart_wait=10   quick match: start anyway N seconds after the first join
+##   auto_start=0   accepted for directory-spawned rooms; expected_players drives the start
 ##
 ## Every 5 s it prints tick, players, room state, traffic, snapshot size, tick cost, RSS and CPU.
 
@@ -26,9 +32,16 @@ var opts := {
 	"grace": "30",
 	"tiebreak": "0",
 	"sudden_death": "0",
+	"room_id": "",
+	"directory_url": "",
+	"secret": "",
+	"expected_players": "0",
+	"autostart_wait": "10",
+	"auto_start": "0",
 }
 
 var server: GameServer
+var reporter: DirectoryReporter
 var started_ms := 0
 var last_report_ms := 0
 var last_cpu_s := 0.0
@@ -52,17 +65,26 @@ func _initialize() -> void:
 	server.sim_substeps = maxi(1, int(opts["speed"]))
 	server.latency_ms = maxi(0, int(opts["latency_ms"]))
 	server.reconnect_grace = maxf(0.0, float(opts["grace"]))
+	server.expected_players = maxi(0, int(opts["expected_players"]))
+	server.autostart_wait = maxf(0.0, float(opts["autostart_wait"]))
 	_tiebreak = float(opts["tiebreak"])
 	_sudden_death = float(opts["sudden_death"])
 	root.add_child(server)
+
+	# The directory is optional: without directory_url the room behaves exactly as before.
+	if str(opts["directory_url"]) != "":
+		reporter = DirectoryReporter.new()
+		reporter.setup(server, str(opts["directory_url"]), str(opts["secret"]),
+				str(opts["room_id"]), int(opts["port"]))
+		root.add_child(reporter)
 
 	started_ms = Time.get_ticks_msec()
 	last_report_ms = started_ms
 	last_cpu_s = _cpu_seconds()
 	last_cpu_ms = started_ms
-	print("SERVE options port=%s name=%s speed=%s duration=%s latency_ms=%s grace=%s" %
+	print("SERVE options port=%s name=%s speed=%s duration=%s latency_ms=%s grace=%s room_id=%s directory=%s expected_players=%s" %
 			[opts["port"], opts["name"], opts["speed"], opts["duration"], opts["latency_ms"],
-			opts["grace"]])
+			opts["grace"], opts["room_id"], opts["directory_url"], opts["expected_players"]])
 
 
 func _process(_delta: float) -> bool:

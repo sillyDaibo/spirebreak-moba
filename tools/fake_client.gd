@@ -13,6 +13,7 @@ extends SceneTree
 ##   start_delay=2   seconds before the host sends START
 ##   quit_delay=2000 keep polling N ms after MATCH_OVER for a clean teardown, then exit
 ##   lobby_ms=0     leave after N ms if no match ever starts (lobby connect/disconnect test)
+##   exit_ms=0      gracefully disconnect and quit after N ms from start (idle/reap tests)
 ##   name=fake       HELLO name
 ##   resume_token=0  skip HELLO and send RESUME with this u32 token (manual reconnect test)
 ##   timeout=2400    give up after N seconds
@@ -38,6 +39,7 @@ var opts := {
 	"start_delay": "2",
 	"quit_delay": "2000",
 	"lobby_ms": "0",
+	"exit_ms": "0",
 	"resume_token": "0",
 }
 
@@ -145,6 +147,13 @@ func _process(_delta: float) -> bool:
 		return false
 	if api == null:
 		return true
+	if not match_over and int(opts["exit_ms"]) > 0 and now - started_ms >= int(opts["exit_ms"]):
+		# Test-only graceful leave: reuse the MATCH_OVER teardown path (peer_disconnect_later)
+		# so the server sees a normal disconnect instead of a UDP timeout.
+		print("FAKE exit_ms reached after %dms" % int(opts["exit_ms"]))
+		match_over = true
+		quit_at_ms = now
+		return false
 	if int(opts["lobby_ms"]) > 0 and not match_started and now - started_ms >= int(opts["lobby_ms"]):
 		print("FAKE lobby hold done after %dms, leaving" % int(opts["lobby_ms"]))
 		quit(0)

@@ -43,7 +43,7 @@ EXCLUDES=(
 	--exclude='*.zip'
 )
 
-cleanup() { rm -f "$TMP"; }
+cleanup() { rm -f "$TMP" "${TMP}.list"; }
 trap cleanup EXIT
 
 log "sizes before pruning (key directories):"
@@ -69,6 +69,16 @@ limit_bytes="$((MAX_MB * 1024 * 1024))"
 if tar -tzf "$OUT" | grep -qE '^\./(\.godot|docs/index\.|shots-|icon-drafts/|android/|preview-)'; then
 	die "bundle contains an excluded artifact"
 fi
+# Deploy assets must travel with the bundle: both units plus the directory env template.
+tar -tzf "$OUT" >"${TMP}.list"
+for asset in \
+	deploy/spirebreak-server.service \
+	deploy/spirebreak-directory.service \
+	deploy/directory.env.example; do
+	grep -qxF "./$asset" "${TMP}.list" || die "bundle is missing $asset"
+done
+rm -f "${TMP}.list"
+log "deploy assets: server unit + directory unit + directory.env.example"
 if [ "$size_bytes" -gt "$limit_bytes" ]; then
 	die "bundle is ${size_mb}MB, over the ${MAX_MB}MB limit"
 fi
