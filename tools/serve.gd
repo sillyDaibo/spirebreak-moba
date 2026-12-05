@@ -19,6 +19,9 @@ extends SceneTree
 ##   expected_players=0  quick match: auto-start at N humans (0 = manual start)
 ##   autostart_wait=10   quick match: start anyway N seconds after the first join
 ##   auto_start=0   accepted for directory-spawned rooms; expected_players drives the start
+##   checkpoint_dir=    write <dir>/<room_id>.json every checkpoint_interval s (empty = off)
+##   restore=auto       auto = resume the saved match on startup; 0 = always start in the lobby
+##   checkpoint_interval=2.0  seconds between atomic checkpoint writes
 ##
 ## Every 5 s it prints tick, players, room state, traffic, snapshot size, tick cost, RSS and CPU.
 
@@ -38,6 +41,9 @@ var opts := {
 	"expected_players": "0",
 	"autostart_wait": "10",
 	"auto_start": "0",
+	"checkpoint_dir": "",
+	"restore": "auto",
+	"checkpoint_interval": "2.0",
 }
 
 var server: GameServer
@@ -69,6 +75,9 @@ func _initialize() -> void:
 	server.autostart_wait = maxf(0.0, float(opts["autostart_wait"]))
 	server.secret = str(opts["secret"])
 	server.room_id = str(opts["room_id"])
+	server.checkpoint_dir = str(opts["checkpoint_dir"])
+	server.restore = str(opts["restore"])
+	server.checkpoint_interval = maxf(0.1, float(opts["checkpoint_interval"]))
 	_tiebreak = float(opts["tiebreak"])
 	_sudden_death = float(opts["sudden_death"])
 	root.add_child(server)
@@ -85,9 +94,10 @@ func _initialize() -> void:
 	last_report_ms = started_ms
 	last_cpu_s = _cpu_seconds()
 	last_cpu_ms = started_ms
-	print("SERVE options port=%s name=%s speed=%s duration=%s latency_ms=%s grace=%s room_id=%s directory=%s expected_players=%s" %
+	print("SERVE options port=%s name=%s speed=%s duration=%s latency_ms=%s grace=%s room_id=%s directory=%s expected_players=%s checkpoint=%s restore=%s" %
 			[opts["port"], opts["name"], opts["speed"], opts["duration"], opts["latency_ms"],
-			opts["grace"], opts["room_id"], opts["directory_url"], opts["expected_players"]])
+			opts["grace"], opts["room_id"], opts["directory_url"], opts["expected_players"],
+			opts["checkpoint_dir"], opts["restore"]])
 
 
 func _process(_delta: float) -> bool:

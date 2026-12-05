@@ -36,6 +36,9 @@ var dusk_lineup: Array = []
 ## Slots driven by a connected human: slot -> true.
 var human_slots := {}
 var sim_substeps := 1
+## Periodic match checkpoint (empty = disabled). Set by GameServer before add_child().
+var checkpoint_dir := ""
+var checkpoint_interval := 2.0
 
 var arena: Arena
 ## slot (0..9) <-> hero net_id, taken from arena.heroes order (dawn 0..4, dusk 0..4).
@@ -59,6 +62,8 @@ var inventory_bytes := 0
 
 var _cmds := {}
 var _finished := false
+## Seconds since the last checkpoint write.
+var _ck_t := 0.0
 ## net_id -> Array[int] of catalog indices last broadcast.
 var _inv_sent := {}
 var _inv_t := 0.0
@@ -95,6 +100,94 @@ func _ready() -> void:
 			[arena.heroes.size(), arena.structures.size(), Engine.physics_ticks_per_second])
 
 
+# ---------------- checkpoints / process-restart recovery ----------------
+
+func checkpoint_path() -> String:
+	var rid := server.room_id if server != null else ""
+	return NetCheckpoint.room_path(checkpoint_dir, rid)
+
+
+func _tick_checkpoint(delta: float) -> void:
+	if checkpoint_dir == "" or server == null or arena == null:
+		return
+	if arena.mode != NetMode.Mode.SERVER:
+		return
+	if _finished or arena.over or checkpoint_interval <= 0.0:
+		return
+	_ck_t += delta
+	if _ck_t < checkpoint_interval:
+		return
+	_ck_t = 0.0
+	var data := NetCheckpoint.capture_room(server)
+	if data.is_empty():
+		return
+	if not NetCheckpoint.save_file(checkpoint_path(), data):
+		push_warning("ROOM checkpoint write failed path=%s" % checkpoint_path())
+
+
+## Rebuilds the Arena from `<checkpoint_dir>/<room_id>.json` (NetRoom is already in the tree
+## with the saved lineup, so _ready has recreated the map, structures and heroes).
+func restore_from(path: String) -> bool:
+	var data := NetCheckpoint.load_file(path)
+	if data.is_empty():
+		return false
+	if int(data.get("version", 0)) != NetCheckpoint.VERSION:
+		return false
+	if str(data.get("state", "")) != "PLAYING":
+		return false
+	if server != null and server.room_id != "" and str(data.get("room_id", "")) != server.room_id:
+		return false
+	var arena_data = data.get("arena", {})
+	if typeof(arena_data) != TYPE_DICTIONARY:
+		return false
+	var ok := restore_from_data(arena_data)
+	if ok and server != null:
+		server.state = GameServer.State.PLAYING
+	return ok
+
+
+func restore_from_data(arena_data: Dictionary) -> bool:
+	if arena == null:
+		return false
+	if not NetCheckpoint.apply_arena(arena, arena_data):
+		return false
+	_finished = false
+	arena.over = false
+	_cmds.clear()
+	_inv_sent.clear()
+	_inv_started = false
+	_inv_t = 0.0
+	_ck_t = 0.0
+	slot_net.clear()
+	net_slot.clear()
+	for slot in mini(GameServer.MAX_SLOTS, arena.heroes.size()):
+		var h: Hero = arena.heroes[slot]
+		slot_net[slot] = h.net_id
+		net_slot[h.net_id] = slot
+	print("ROOM restored tick=%d time=%.1f units=%d heroes=%d structures=%d" %
+			[arena.net_tick, arena.time, arena.units.size(), arena.heroes.size(),
+			arena.structures.size()])
+	return true
+
+
+## Every peer is gone after a process restart: bots keep the match running until RESUME.
+## Iterate the slot map (not human_slots, which is empty on a fresh room) so a captured
+## is_player=true hero actually becomes bot-driven.
+func release_all_humans() -> void:
+	for slot in slot_net.keys().duplicate():
+		release_slot(int(slot))
+		if arena == null:
+			continue
+		var h = arena.by_net_id.get(int(slot_net.get(slot, 0)))
+		if h is Hero:
+			var hero := h as Hero
+			hero.input_move = Vector2.ZERO
+			hero.has_move_point = false
+			hero.attack_command = false
+			hero.attack_target = null
+	human_slots.clear()
+
+
 func _physics_process(delta: float) -> void:
 	if arena == null or _finished:
 		return
@@ -114,6 +207,7 @@ func _physics_process(delta: float) -> void:
 		_sync_inventory()
 	if arena.over:
 		_finish_match()
+	_tick_checkpoint(delta)
 
 
 # ---------------- input ----------------
@@ -280,6 +374,7 @@ func _finish_match() -> void:
 	if _finished:
 		return
 	_finished = true
+	NetCheckpoint.remove_file(checkpoint_path())
 	if server != null:
 		server.broadcast(NetProtocol.encode_match_over(arena.winner, arena.end_reason), RELIABLE)
 	print("ROOM match over winner=%d reason=\"%s\" tick=%d snapshots=%d chunks=%d max_chunk=%dB kills=%d casts=%d shots=%d cast_fx=%d impacts=%d fx_bytes=%d inventory=%d inv_bytes=%d dbg=%s" %

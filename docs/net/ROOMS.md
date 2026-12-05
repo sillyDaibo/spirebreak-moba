@@ -60,7 +60,44 @@ godot --headless --path . -s tools/serve.gd -- \
   秒，就走与房主 START 相同的 `_start_match()` 路径自动开局。
 - `directory_url` 为空时房间完全照旧，不依赖目录；手工 `--connect=host:port` 不受影响。
 - 房间每 2 s 上报 `players/humans/state`；启动后先上报一次 `/internal/room-ready`。
+- `checkpoint_dir=`：开启对局检查点，写入 `<checkpoint_dir>/<room_id>.json`；为空（默认）
+  完全关闭。仅在显式配置时启用，单机 LOCAL 与大厅行为不变。
+- `checkpoint_interval=2.0`：检查点写盘周期（秒，最小 0.1）。测试会用更小的值。
+- `restore=auto|0`：`auto`（默认）启动时若发现本房间的检查点就恢复同一局；`0` 强制从
+  大厅开始（检查点文件保留，下一局会覆盖）。
 - 日志前缀：`SERVER ...`、`DIRREPORT ...`。
+
+## 对局检查点与进程重启恢复
+
+房间进程每 `checkpoint_interval` 秒把整局权威状态原子写到
+`<checkpoint_dir>/<room_id>.json`（临时文件 + rename，目录不存在会自动创建）。写盘失败只
+`push_warning`，不会阻塞 tick。文件顶层：
+
+```json
+{"version": 1, "room_id": "ab12-1f3e", "state": "PLAYING", "saved_at": 1796450000,
+ "arena": {"time": 123.4, "net_tick": 7404, "units": [...], "projectiles": [...], ...},
+ "server": {"slots": [...], "tokens": {...}, "dawn_ids": [...], "dusk_ids": [...], ...}}
+```
+
+- **周期与丢失窗口**：默认 2 s，进程被 SIGKILL/断电时丢失最近 0–2 s 的模拟。
+- **恢复流程**：进程启动 → 绑定端口 → 若 `restore=auto` 且文件存在 → 读取校验 →
+  按检查点里的 lineup 新建 Arena（`_ready` 重建地图/兵线/建筑）→ 覆盖动态状态 →
+  直接进入 `PLAYING`，**不重发 MATCH_START**。所有 slot 的 `peer=0`、
+  `disconnected_at=now`（重新开始 grace），token 继续有效；英雄先交给 BotBrain 代打。
+- **客户端**：已连着的客户端在 30 s grace 内用原 token `RESUME`，服务端回
+  `RESUME_OK`，继续收到快照，比赛照常打到结束。客户端进程本身重启（Arena 丢失）仍
+  **不支持**。
+- **已保存**：比赛计时/胜利条件、击杀/推塔数、兵线波次与前线、英雄（等级/经验/金币/
+  蓝量/装备/技能等级与 CD/复活/回城/冲刺/状态）、兵线小兵、野怪与营地刷新计时、
+  建筑血量/目标/攻击计时、飞行中的投射物、金币/经验累计、喷泉/神龛 CD 等。
+- **不恢复**：`AreaFx`（Sky Volley / Star Snare / Night Bloom / 墙 / Spring Chorus 等）
+  是短时视觉 + 立即结算效果，丢失可接受；英雄 `timers` 里的 Callable 子效果
+  （Twin Fang 第二段、Hundred Petals 连击）和投射物/冲刺的 `on_hit` 回调无法序列化，
+  恢复后按普通移动/伤害继续；`aim_preview` 等纯 UI 状态不保存。
+- **清理**：`MATCH_OVER` 或回到 `LOBBY` 时删除检查点。文件损坏、版本不符、解析异常：
+  记 `SERVER checkpoint restore failed ...` error 日志，删除坏文件，降级回 `LOBBY`，
+  不崩溃。
+- 跨机器迁移和回放不在范围内；检查点格式 `version=1`，字段变化时递增并拒绝旧文件。
 
 ## HTTP API
 

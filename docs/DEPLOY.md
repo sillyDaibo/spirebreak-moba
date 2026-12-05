@@ -273,6 +273,34 @@ StandardError=journal
 unit 还设置了 `HOME`、`XDG_DATA_HOME`、`XDG_CONFIG_HOME` 到 `/opt/spirebreak` 下，
 避免 Godot 往 `/root` 写用户数据。`GODOT_SILENCE_ROOT_WARNING=1` 关闭 root 运行提示。
 
+### 5.1 对局检查点与进程重启恢复（可选，默认关闭）
+
+给房间打开检查点后，进程被 SIGKILL / 机器重启，可以在同一端口恢复同一局：
+
+```ini
+ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/serve.gd -- \
+  port=27015 room_id=standalone checkpoint_dir=/var/lib/spirebreak/checkpoints \
+  checkpoint_interval=2.0 restore=auto
+```
+
+- `checkpoint_dir` 为空 = 关闭（默认，行为与之前完全一致）；目录不存在会自动创建。
+- 每 `checkpoint_interval`（默认 2 s）原子写
+  `/var/lib/spirebreak/checkpoints/<room_id>.json`（临时文件 + rename）。
+- `restore=auto`：启动时若文件存在且 `version`/`room_id` 匹配，直接恢复为 `PLAYING`，
+  **不重发 MATCH_START**；`restore=0` 强制从大厅开始。
+- 恢复后所有 slot 的 `peer=0`、`disconnected_at=now`，token 保留；客户端在 30 s grace
+  内用原 token `RESUME` 即可继续，英雄在重连前由 BotBrain 代打。
+- 丢失窗口最多约一个写盘周期（默认 0–2 s 模拟）；`AreaFx` 与依赖 Callable 的技能
+  子效果不恢复；客户端进程重启仍不支持。
+- 文件损坏/版本不符会打印 `SERVER checkpoint restore failed ...` error、删除坏文件并回到
+  大厅，不会崩溃。`MATCH_OVER` 或回到大厅时检查点自动删除。
+- 部署时记得让 `/var/lib/spirebreak/checkpoints` 对服务用户可写，并把它放进备份策略
+  （里面是一次性的当前对局状态，不是账号数据）。
+- 目录/快速匹配房间也可以给每个房间传同样的三个参数；`room_id` 不同则文件互不覆盖。
+  详见 `docs/net/ROOMS.md` 的“对局检查点与进程重启恢复”。
+- 回归测试：`godot --headless --path . -s tools/test_checkpoint.gd`（含字段完整性、
+  等价性、继续模拟、kill -9 重启、损坏文件、LOCAL 零影响；约 1 分钟）。
+
 ---
 
 ## 6. 压测工具

@@ -86,6 +86,11 @@ var tokens := {}
 ## instead of "unknown".
 var expired_tokens := {}
 var room: NetRoom = null
+## Match checkpoints: empty dir = disabled (default). Enabled only by an explicit serve option.
+var checkpoint_dir := ""
+var checkpoint_interval := 2.0
+## "auto" restores <checkpoint_dir>/<room_id>.json on startup; "0" always starts in the lobby.
+var restore := "auto"
 
 ## Reconnect telemetry (also asserted by tools/test_reconnect_match.gd).
 var resume_ok := 0
@@ -140,6 +145,8 @@ func _ready() -> void:
 		slots.append({"peer": 0, "name": "", "pick": 255, "ready": false,
 				"token": 0, "disconnected_at": 0, "key": ""})
 	_setup_transport()
+	if checkpoint_dir != "":
+		_maybe_restore_checkpoint()
 
 
 func _setup_transport() -> void:
@@ -200,6 +207,70 @@ func shutdown() -> void:
 		peer.close()
 		peer = null
 	api = null
+
+
+# ---------------- match checkpoints / process-restart recovery ----------------
+
+func checkpoint_path() -> String:
+	return NetCheckpoint.room_path(checkpoint_dir, room_id)
+
+
+## Runs at the end of _ready(), before any peer can connect, so a resuming client never
+## races the restore and falls into the lobby path.
+func _maybe_restore_checkpoint() -> void:
+	if checkpoint_dir == "" or str(restore) == "0":
+		return
+	var path := checkpoint_path()
+	if path == "" or not FileAccess.file_exists(path):
+		return
+	restore_from_checkpoint(path)
+
+
+## Loads the saved match and jumps straight to PLAYING. A corrupt/incompatible file is an
+## error log + lobby fallback, never a crash.
+func restore_from_checkpoint(path: String) -> bool:
+	if state != State.LOBBY or room != null:
+		return false
+	var data := NetCheckpoint.load_file(path)
+	if data.is_empty():
+		_restore_failed(path, "unreadable or malformed JSON")
+		return false
+	if int(data.get("version", 0)) != NetCheckpoint.VERSION:
+		_restore_failed(path, "version %s != %d" % [str(data.get("version", "?")), NetCheckpoint.VERSION])
+		return false
+	if str(data.get("state", "")) != "PLAYING":
+		_restore_failed(path, "state %s is not PLAYING" % str(data.get("state", "?")))
+		return false
+	if room_id != "" and str(data.get("room_id", "")) != room_id:
+		_restore_failed(path, "room_id %s != %s" % [str(data.get("room_id", "?")), room_id])
+		return false
+	if not NetCheckpoint.apply_room(self, data):
+		_restore_failed(path, "state could not be applied")
+		return false
+	print("SERVER checkpoint restored room=%s tick=%d slots=%d tokens=%d file=%s" %
+			[room_id, room.arena.net_tick, _human_count(), tokens.size(), path])
+	return true
+
+
+func _restore_failed(path: String, reason: String) -> void:
+	var msg := "SERVER checkpoint restore failed reason=\"%s\" file=%s" % [reason, path]
+	push_error(msg)
+	print(msg)
+	NetCheckpoint.remove_file(path)
+	if room != null:
+		room.queue_free()
+		room = null
+	state = State.LOBBY
+	peers.clear()
+	tokens.clear()
+	expired_tokens.clear()
+	_resume_peers.clear()
+	_resume_wait_at.clear()
+	_pending_welcome.clear()
+	_welcomed.clear()
+	for i in MAX_SLOTS:
+		slots[i] = {"peer": 0, "name": "", "pick": 255, "ready": false,
+				"token": 0, "disconnected_at": 0, "key": ""}
 
 
 # ---------------- connection / slot management ----------------
@@ -838,6 +909,8 @@ func _start_match() -> void:
 	room.sim_substeps = sim_substeps
 	room.dawn_lineup = dawn
 	room.dusk_lineup = dusk
+	room.checkpoint_dir = checkpoint_dir
+	room.checkpoint_interval = checkpoint_interval
 	room.finished.connect(_on_room_finished)
 	for slot in MAX_SLOTS:
 		if int(slots[slot]["peer"]) != 0:
@@ -938,6 +1011,7 @@ func _on_room_finished(winner: int, reason: String) -> void:
 	if state != State.PLAYING:
 		return
 	state = State.POST_MATCH
+	NetCheckpoint.remove_file(checkpoint_path())
 	_post_timer = POST_MATCH_DELAY
 	# A slot that is still disconnected when the match ends can no longer resume: the Arena
 	# is gone. Invalidate its token so a late RESUME gets RESUME_FAIL 2 instead of a stale OK.
@@ -972,6 +1046,7 @@ func _return_to_lobby() -> void:
 	if room != null:
 		room.queue_free()
 		room = null
+	NetCheckpoint.remove_file(checkpoint_path())
 	state = State.LOBBY
 	_reset_lobby_slots()
 	_first_human_ms = Time.get_ticks_msec() if _human_count() > 0 else 0
