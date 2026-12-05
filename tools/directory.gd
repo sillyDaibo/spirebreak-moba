@@ -16,8 +16,12 @@ extends SceneTree
 ##   queue_timeout=20        seconds before the oldest waiting group starts with fewer than 10
 ##   autostart_wait=10       seconds a quick-match room waits for more humans before starting
 ##   party_ttl=900           seconds a party may stay idle before it is dissolved
+##   checkpoint_dir=         room checkpoints; also enables crash respawn (empty = off)
+##   checkpoint_interval=2.0 seconds between room checkpoint writes
+##   room_stale=6            seconds without a heartbeat before a room is considered lost
+##   orphan_timeout=60       seconds a restored room may stay without any human before it is killed
 ##   secret=...              shared secret for /internal/*, JOIN tickets and sessions
-##   data=user://directory.json  accounts / MMR / history / sessions (atomic JSON)
+##   data=user://directory.json  accounts / MMR / history / sessions / room registry (atomic JSON)
 ##   auth_ip_per_min=10      auth requests per remote IP per minute
 ##   auth_user_per_s=1       auth requests per username per second
 ##   auth_max_fail=5         bad password attempts before a 60 s lock
@@ -35,7 +39,6 @@ const MAX_CONNS := 32
 const MAX_BODY := 8192
 const MAX_HEADER := 16384
 const REQUEST_TIMEOUT_MS := 5000
-const STALE_MS := 10000
 const TICKET_TTL_MS := 120000
 const JOIN_TICKET_TTL_S := 1800
 const MATCH_SIZE := 10
@@ -50,6 +53,13 @@ const HISTORY_LIMIT := 20
 const SESSION_TTL_S := 14 * 24 * 3600
 const SAVE_IDLE_MS := 2000
 const SAVE_PERIOD_MS := 30000
+## A directory restart gives an adopted room 6 s to prove it is still alive.
+const ADOPT_TIMEOUT_MS := 6000
+## A freshly spawned process gets 15 s to bind its port and report ready.
+const SPAWN_TIMEOUT_MS := 15000
+## 3 respawns are allowed inside the window; the 4th crash marks the room dead.
+const CRASH_DEAD_COUNT := 4
+const CRASH_WINDOW_MS := 60000
 
 const JoinTicket := preload("res://scripts/net/join_ticket.gd")
 const NetCrypto := preload("res://scripts/net/crypto.gd")
@@ -63,6 +73,10 @@ var opts := {
 	"queue_timeout": "20",
 	"autostart_wait": "10",
 	"party_ttl": "900",
+	"checkpoint_dir": "",
+	"checkpoint_interval": "2.0",
+	"room_stale": "6",
+	"orphan_timeout": "60",
 	"secret": "",
 	"data": "user://directory.json",
 	"auth_ip_per_min": "10",
@@ -102,6 +116,11 @@ var _auth_user := {}
 var _auth_fail := {}
 ## room_id -> {"sig": String, "response": Dictionary} for idempotent result reports.
 var _results := {}
+## Persisted room registry: room_id -> {code, port, pid, expected_players,
+## autostart_wait, name, created_at, checkpoint_dir, restored}.
+var _registry := {}
+## room_id -> {"count": int, "first_ms": int} crash-loop guard.
+var _crashes := {}
 
 var _port := 8088
 var _public_host := "127.0.0.1"
@@ -111,6 +130,12 @@ var _queue_timeout_s := 20
 var _queue_timeout_ms := 20000
 var _autostart_wait_s := 10.0
 var _party_ttl_s := 900
+var _checkpoint_dir := ""
+var _checkpoint_interval_s := 2.0
+var _room_stale_s := 6
+var _room_stale_ms := 6000
+var _orphan_timeout_s := 60
+var _orphan_timeout_ms := 60000
 var _secret := ""
 var _tiebreak := "0"
 var _sudden_death := "0"
@@ -131,6 +156,8 @@ var _last_report_ms := 0
 var _last_queue_tick_ms := 0
 var _spawns := 0
 var _reaped := 0
+var _respawned := 0
+var _dead_rooms := 0
 var _dead := false
 
 
@@ -148,6 +175,12 @@ func _initialize() -> void:
 	_queue_timeout_ms = _queue_timeout_s * 1000
 	_autostart_wait_s = maxf(0.0, float(opts["autostart_wait"]))
 	_party_ttl_s = maxi(1, int(opts["party_ttl"]))
+	_checkpoint_dir = str(opts["checkpoint_dir"]).strip_edges()
+	_checkpoint_interval_s = maxf(0.1, float(opts["checkpoint_interval"]))
+	_room_stale_s = maxi(1, int(opts["room_stale"]))
+	_room_stale_ms = _room_stale_s * 1000
+	_orphan_timeout_s = maxi(1, int(opts["orphan_timeout"]))
+	_orphan_timeout_ms = _orphan_timeout_s * 1000
 	_tiebreak = str(opts["tiebreak"])
 	_sudden_death = str(opts["sudden_death"])
 	_report_s = maxf(0.5, float(opts["report"]))
@@ -187,6 +220,7 @@ func _initialize() -> void:
 			[_port, _public_host, _cap, _free_ports[0] if not _free_ports.is_empty() else 0,
 			_free_ports[-1] if not _free_ports.is_empty() else 0, _idle_s, _queue_timeout_s,
 			_party_ttl_s, _accounts.size(), _data_path, _secret])
+	_recover_rooms()
 
 
 func _process(_delta: float) -> bool:
@@ -483,12 +517,13 @@ func _list_rooms(c: Dictionary) -> void:
 		var r: Dictionary = _rooms[id]
 		if not bool(r["ready"]):
 			continue
-		if now - int(r["last_hb"]) > STALE_MS:
+		if now - int(r["last_hb"]) > _room_stale_ms:
 			continue
 		var ref := _room_ref(r)
 		ref["players"] = int(r["players"])
 		ref["humans"] = int(r["humans"])
 		ref["state"] = str(r["state"])
+		ref["status"] = str(r.get("phase", "live"))
 		ref["rss_mb"] = _rss_mb(int(r["pid"]))
 		ref["age_s"] = int((now - int(r["spawned_ms"])) / 1000)
 		arr.append(ref)
@@ -518,9 +553,17 @@ func _room_ready(c: Dictionary, data: Dictionary) -> void:
 		return
 	var r: Dictionary = _rooms[rid]
 	r["ready"] = true
+	r["phase"] = "live"
 	r["last_hb"] = Time.get_ticks_msec()
 	if int(r["idle_since"]) == 0:
 		r["idle_since"] = Time.get_ticks_msec()
+	if _registry.has(rid):
+		var reg: Dictionary = _registry[rid]
+		reg["code"] = str(r["code"])
+		reg["port"] = int(r["port"])
+		reg["pid"] = int(r["pid"])
+	# Force the registry to disk once per room so an immediate directory crash still adopts.
+	_save_data()
 	print("DIR ready code=%s room=%s port=%d pid=%d" %
 			[r["code"], rid, int(r["port"]), int(r["pid"])])
 	_respond(c, 200, {"ok": true})
@@ -535,10 +578,23 @@ func _room_heartbeat(c: Dictionary, data: Dictionary) -> void:
 		return
 	var now := Time.get_ticks_msec()
 	var r: Dictionary = _rooms[rid]
+	if str(r.get("phase", "")) == "adopting":
+		r["ready"] = true
+		r["phase"] = "live"
+		r["idle_since"] = now
+		print("DIR adopt code=%s room=%s port=%d pid=%d" %
+				[r["code"], rid, int(r["port"]), int(r["pid"])])
 	r["players"] = maxi(0, int(data.get("players", 0)))
 	r["humans"] = maxi(0, int(data.get("humans", r["players"])))
+	if int(r["humans"]) > 0:
+		r["human_seen"] = true
 	r["state"] = str(data.get("state", "LOBBY"))
 	r["last_hb"] = now
+	if _registry.has(rid):
+		var reg: Dictionary = _registry[rid]
+		reg["code"] = str(r["code"])
+		reg["port"] = int(r["port"])
+		reg["pid"] = int(r["pid"])
 	var reap := _heartbeat_reap(r, now)
 	_respond(c, 200, {"ok": true, "reap": reap})
 
@@ -552,26 +608,45 @@ func _check_secret(c: Dictionary, data: Dictionary) -> bool:
 
 # ---------------------------------------------------------------- rooms
 
-func _spawn_room(room_name: String, expected_players: int, auto_start: bool) -> Dictionary:
-	var port := _take_port()
-	if port < 0:
+## Spawns one room process. `restore` is non-empty for a crash/restart respawn and carries
+## the original room_id, code, port and timing so the client keeps the same endpoint.
+func _spawn_room(room_name: String, expected_players: int, auto_start: bool,
+		restore := {}) -> Dictionary:
+	var forced := not restore.is_empty()
+	var port := int(restore.get("port", 0)) if forced else _take_port()
+	if port <= 0:
 		return {}
-	var code := _new_code()
-	var room_id := code + "-" + _rand_hex(4)
+	_free_ports.erase(port)
+	var code := str(restore.get("code", "")) if forced else _new_code()
+	if code == "":
+		code = _new_code()
+	var room_id := str(restore.get("room_id", "")) if forced else code + "-" + _rand_hex(4)
+	if room_id == "":
+		room_id = code + "-" + _rand_hex(4)
+	var exp := int(restore.get("expected_players", expected_players)) if forced else expected_players
+	var wait_s := float(restore.get("autostart_wait", _autostart_wait_s)) if forced else _autostart_wait_s
+	var label := str(restore.get("name", room_name)) if forced else room_name
+	var auto := bool(restore.get("auto_start", auto_start)) if forced else auto_start
+	var created_at := int(restore.get("created_at", int(Time.get_unix_time_from_system()))) \
+			if forced else int(Time.get_unix_time_from_system())
 	var now := Time.get_ticks_msec()
 	var room := {
 		"room_id": room_id,
 		"code": code,
 		"port": port,
 		"pid": 0,
-		"name": room_name,
+		"name": label,
 		"ready": false,
 		"players": 0,
 		"humans": 0,
-		"state": "LOBBY",
+		"state": "PLAYING" if forced else "LOBBY",
+		"phase": "respawning" if forced else "spawning",
 		"spawned_ms": now,
 		"last_hb": now,
 		"idle_since": now,
+		"restored": forced,
+		"restored_ms": now,
+		"human_seen": false,
 	}
 	var args := [
 		"--headless",
@@ -582,14 +657,18 @@ func _spawn_room(room_name: String, expected_players: int, auto_start: bool) -> 
 		"room_id=%s" % room_id,
 		"directory_url=http://127.0.0.1:%d" % _port,
 		"secret=%s" % _secret,
-		"expected_players=%d" % expected_players,
-		"autostart_wait=%.0f" % _autostart_wait_s,
+		"expected_players=%d" % exp,
+		"autostart_wait=%.0f" % wait_s,
 		"speed=1",
 		"tiebreak=%s" % _tiebreak,
 		"sudden_death=%s" % _sudden_death,
 	]
-	if auto_start:
+	if auto:
 		args.append("auto_start=1")
+	if _checkpoint_dir != "":
+		args.append("checkpoint_dir=%s" % _checkpoint_dir)
+		args.append("checkpoint_interval=%.2f" % _checkpoint_interval_s)
+		args.append("restore=auto")
 	var pid := OS.create_process(OS.get_executable_path(), args)
 	if pid <= 0:
 		_free_port(port)
@@ -597,10 +676,170 @@ func _spawn_room(room_name: String, expected_players: int, auto_start: bool) -> 
 	room["pid"] = pid
 	_rooms[room_id] = room
 	_room_id_by_port[port] = room_id
-	_spawns += 1
-	print("DIR spawn code=%s room=%s port=%d pid=%d expected=%d auto_start=%s" %
-			[code, room_id, port, pid, expected_players, str(auto_start)])
+	_registry[room_id] = {
+		"code": code,
+		"port": port,
+		"pid": pid,
+		"expected_players": exp,
+		"autostart_wait": wait_s,
+		"auto_start": auto,
+		"name": label,
+		"created_at": created_at,
+		"checkpoint_dir": _checkpoint_dir,
+		"restored": forced,
+	}
+	if forced:
+		_respawned += 1
+		print("DIR respawn code=%s room=%s port=%d pid=%d expected=%d restored=true" %
+				[code, room_id, port, pid, exp])
+	else:
+		_spawns += 1
+		print("DIR spawn code=%s room=%s port=%d pid=%d expected=%d auto_start=%s" %
+				[code, room_id, port, pid, exp, str(auto)])
+	_save_data()
 	return room
+
+
+# ---------------------------------------------------------------- recovery / respawn
+
+func _checkpoint_path(room_id: String) -> String:
+	if _checkpoint_dir == "":
+		return ""
+	return _checkpoint_dir.path_join(room_id.replace("/", "_") + ".json")
+
+
+## True only for a live (non-zombie) process. OS.is_process_running() only knows about this
+## process's own children, so an adopted room (reparented to init after a directory crash)
+## must be probed with kill -0; the /proc state check filters zombies.
+func _pid_alive(pid: int) -> bool:
+	if pid <= 0:
+		return false
+	var out: Array = []
+	if OS.execute("kill", ["-0", str(pid)], out) != 0:
+		return false
+	out.clear()
+	if OS.execute("cat", ["/proc/%d/stat" % pid], out) != 0 or out.is_empty():
+		return true
+	var txt := str(out[0])
+	var close := txt.rfind(")")
+	if close < 0:
+		return true
+	return not txt.substr(close + 2).begins_with("Z")
+
+
+func _stop_pid(pid: int) -> void:
+	if _pid_alive(pid):
+		OS.kill(pid)
+
+
+## Distinguishes our room from a recycled PID. Unknown/unreadable cmdline counts as a match
+## so a duplicate room is never spawned on top of a possibly-live process.
+func _pid_is_room(pid: int, room_id: String) -> bool:
+	var out: Array = []
+	if OS.execute("tr", ["\\0", " ", "/proc/%d/cmdline" % pid], out) != 0 or out.is_empty():
+		return true
+	var cmd := str(out[0])
+	if not cmd.contains("tools/serve.gd"):
+		return false
+	return cmd.contains("room_id=" + room_id)
+
+
+## Binds and immediately closes a UDP probe; false means another process owns the port.
+func _port_bindable(port: int) -> bool:
+	var probe := ENetMultiplayerPeer.new()
+	var err := probe.create_server(port, 1)
+	probe.close()
+	return err == OK
+
+
+func _note_crash(room_id: String, now: int) -> int:
+	var rec: Dictionary = _crashes.get(room_id, {"count": 0, "first_ms": now})
+	if now - int(rec["first_ms"]) > CRASH_WINDOW_MS:
+		rec = {"count": 0, "first_ms": now}
+	rec["count"] = int(rec["count"]) + 1
+	_crashes[room_id] = rec
+	return int(rec["count"])
+
+
+func _prune_crashes(now: int) -> void:
+	for rid in _crashes.keys():
+		if now - int(_crashes[rid]["first_ms"]) > CRASH_WINDOW_MS:
+			_crashes.erase(rid)
+
+
+## Directory start: adopt rooms whose process survived, respawn rooms whose process died but
+## whose checkpoint survived, and drop everything else. Never spawns a duplicate of a live pid.
+func _recover_rooms() -> void:
+	var saved := _registry.duplicate(true)
+	var adopted := 0
+	var respawned := 0
+	var dropped := 0
+	var now := Time.get_ticks_msec()
+	for rid in saved.keys():
+		var reg = saved[rid]
+		if typeof(reg) != TYPE_DICTIONARY:
+			_registry.erase(rid)
+			dropped += 1
+			continue
+		var room_id := str(rid)
+		var d: Dictionary = reg
+		var port := int(d.get("port", 0))
+		var code := str(d.get("code", ""))
+		if port <= 0 or code == "":
+			if port > 0:
+				_free_port(port)
+			_registry.erase(room_id)
+			dropped += 1
+			continue
+		_free_ports.erase(port)
+		var pid := int(d.get("pid", 0))
+		if _pid_alive(pid) and _pid_is_room(pid, room_id):
+			_rooms[room_id] = {
+				"room_id": room_id, "code": code, "port": port, "pid": pid,
+				"name": str(d.get("name", "room")), "ready": false, "players": 0,
+				"humans": 0, "state": "PLAYING", "phase": "adopting",
+				"spawned_ms": now, "last_hb": now, "idle_since": now,
+				"restored": bool(d.get("restored", false)), "restored_ms": now,
+				"human_seen": false,
+			}
+			_room_id_by_port[port] = room_id
+			adopted += 1
+			print("DIR recover adopt code=%s room=%s port=%d pid=%d" % [code, room_id, port, pid])
+			continue
+		var cp := _checkpoint_path(room_id)
+		if cp == "" or not FileAccess.file_exists(cp):
+			_free_port(port)
+			_registry.erase(room_id)
+			dropped += 1
+			print("DIR recover drop code=%s room=%s reason=no_process_no_checkpoint" %
+					[code, room_id])
+			continue
+		if not _port_bindable(port):
+			push_error("DIRECTORY: room %s not restored: port %d is owned by another process" %
+					[room_id, port])
+			_registry.erase(room_id)
+			dropped += 1
+			print("DIR recover drop code=%s room=%s reason=port_conflict port=%d" %
+					[code, room_id, port])
+			continue
+		var room := _spawn_room(str(d.get("name", "room")), int(d.get("expected_players", 0)),
+				bool(d.get("auto_start", false)), {
+					"room_id": room_id, "code": code, "port": port,
+					"expected_players": int(d.get("expected_players", 0)),
+					"autostart_wait": float(d.get("autostart_wait", _autostart_wait_s)),
+					"auto_start": bool(d.get("auto_start", false)),
+					"name": str(d.get("name", "room")),
+					"created_at": int(d.get("created_at", int(Time.get_unix_time_from_system()))),
+				})
+		if room.is_empty():
+			_registry.erase(room_id)
+			dropped += 1
+			push_error("DIRECTORY: room %s could not be respawned after directory restart" % room_id)
+		else:
+			respawned += 1
+	_save_data()
+	print("DIR recover rooms=%d adopted=%d respawned=%d dropped=%d" %
+			[saved.size(), adopted, respawned, dropped])
 
 
 func _room_ref(r: Dictionary) -> Dictionary:
@@ -634,33 +873,163 @@ func _heartbeat_reap(r: Dictionary, now: int) -> bool:
 
 
 func _reap_tick(now: int) -> void:
+	_prune_crashes(now)
 	for id in _rooms.keys():
 		if not _rooms.has(id):
 			continue
 		var r: Dictionary = _rooms[id]
+		var phase := str(r.get("phase", "live"))
+		if phase == "dead":
+			continue
+		if phase == "adopting":
+			if bool(r["ready"]):
+				continue
+			if now - int(r["spawned_ms"]) > ADOPT_TIMEOUT_MS:
+				print("DIR adopt timeout code=%s room=%s pid=%d" %
+						[r["code"], id, int(r["pid"])])
+				_handle_lost(r, now, "adopt timeout")
+			continue
+		if bool(r.get("restored", false)) and bool(r["ready"]) \
+				and not bool(r.get("human_seen", false)) \
+				and str(r["state"]) == "PLAYING":
+			if now - int(r["restored_ms"]) >= _orphan_timeout_ms:
+				_orphan_kill(r)
+				continue
 		if not bool(r["ready"]):
-			if now - int(r["spawned_ms"]) > 15000:
+			if now - int(r["spawned_ms"]) > SPAWN_TIMEOUT_MS:
+				print("DIR spawn timeout code=%s room=%s pid=%d" %
+						[r["code"], id, int(r["pid"])])
+				_handle_lost(r, now, "spawn timeout")
+			continue
+		var age := now - int(r["last_hb"])
+		if age > _room_stale_ms:
+			var st := str(r["state"])
+			var cp := _checkpoint_path(str(r["room_id"]))
+			var has_cp := cp != "" and FileAccess.file_exists(cp)
+			if st == "PLAYING" or bool(r.get("restored", false)) or has_cp:
+				_handle_lost(r, now, "heartbeat %dms" % age)
+			elif age >= _idle_s * 1000:
+				# LOBBY / POST_MATCH rooms are not respawned: idle cleanup still owns them.
 				_reap(r)
 			continue
-		var stale := now - int(r["last_hb"]) > STALE_MS
-		if stale and now - int(r["last_hb"]) >= _idle_s * 1000:
-			_reap(r)
-			continue
 		_heartbeat_reap(r, now)
+
+
+## One lost heartbeat / failed start. Counts toward the crash guard, then kills a possibly
+## wedged process and respawns from the checkpoint (or drops the room when nothing remains).
+func _handle_lost(r: Dictionary, now: int, why: String) -> void:
+	var rid := str(r["room_id"])
+	r["phase"] = "stale"
+	var count := _note_crash(rid, now)
+	print("DIR stale code=%s room=%s pid=%d port=%d crashes=%d reason=%s" %
+			[r["code"], rid, int(r["pid"]), int(r["port"]), count, why])
+	if count >= CRASH_DEAD_COUNT:
+		_mark_dead(r, "crash loop %d in <=%ds" % [count, CRASH_WINDOW_MS / 1000])
+		return
+	_stop_pid(int(r["pid"]))
+	_respawn_or_drop(r)
+
+
+func _respawn_or_drop(r: Dictionary) -> void:
+	var rid := str(r["room_id"])
+	var port := int(r["port"])
+	var cp := _checkpoint_path(rid)
+	if cp == "" or not FileAccess.file_exists(cp):
+		_forget_room(r, "no checkpoint", true)
+		return
+	# Give the just-killed process a moment to release its socket before probing.
+	OS.delay_msec(50)
+	if not _port_bindable(port):
+		push_error("DIRECTORY: room %s not respawned: port %d is owned by another process" %
+				[rid, port])
+		_forget_room(r, "port conflict", false)
+		return
+	var reg: Dictionary = _registry.get(rid, {})
+	var room := _spawn_room(str(reg.get("name", r.get("name", "room"))),
+			int(reg.get("expected_players", 0)), bool(reg.get("auto_start", false)), {
+				"room_id": rid,
+				"code": str(reg.get("code", r["code"])),
+				"port": port,
+				"expected_players": int(reg.get("expected_players", 0)),
+				"autostart_wait": float(reg.get("autostart_wait", _autostart_wait_s)),
+				"auto_start": bool(reg.get("auto_start", false)),
+				"name": str(reg.get("name", r.get("name", "room"))),
+				"created_at": int(reg.get("created_at", int(Time.get_unix_time_from_system()))),
+			})
+	if room.is_empty():
+		push_error("DIRECTORY: room %s respawn failed (process did not start)" % rid)
+		_forget_room(r, "spawn failed", true)
+
+
+## Drops a room without treating it as a crash (idle reap, missing checkpoint, port conflict).
+func _forget_room(r: Dictionary, why: String, release_port: bool) -> void:
+	var rid := str(r["room_id"])
+	var port := int(r["port"])
+	if release_port:
+		_free_port(port)
+	else:
+		_free_ports.erase(port)
+	_rooms.erase(rid)
+	_room_id_by_port.erase(port)
+	_registry.erase(rid)
+	_crashes.erase(rid)
+	print("DIR drop code=%s room=%s port=%d reason=%s" % [r["code"], rid, port, why])
+	_save_data()
+
+
+func _mark_dead(r: Dictionary, why: String) -> void:
+	var rid := str(r["room_id"])
+	var port := int(r["port"])
+	_stop_pid(int(r["pid"]))
+	var cp := _checkpoint_path(rid)
+	if cp != "" and FileAccess.file_exists(cp):
+		DirAccess.remove_absolute(cp)
+	_rooms.erase(rid)
+	_room_id_by_port.erase(port)
+	_registry.erase(rid)
+	_crashes.erase(rid)
+	_free_port(port)
+	_dead_rooms += 1
+	push_error("DIRECTORY: room %s marked dead: %s" % [rid, why])
+	print("DIR dead code=%s room=%s pid=%d port=%d reason=%s" %
+			[r["code"], rid, int(r["pid"]), port, why])
+	_save_data()
+
+
+## A restored match with no human for `orphan_timeout` is a bot-only room: kill it and remove
+## its checkpoint so it cannot eat memory forever.
+func _orphan_kill(r: Dictionary) -> void:
+	var rid := str(r["room_id"])
+	var port := int(r["port"])
+	_stop_pid(int(r["pid"]))
+	var cp := _checkpoint_path(rid)
+	if cp != "" and FileAccess.file_exists(cp):
+		DirAccess.remove_absolute(cp)
+	_rooms.erase(rid)
+	_room_id_by_port.erase(port)
+	_registry.erase(rid)
+	_crashes.erase(rid)
+	_free_port(port)
+	_dead_rooms += 1
+	print("DIR orphan code=%s room=%s pid=%d port=%d timeout=%ds checkpoint=removed" %
+			[r["code"], rid, int(r["pid"]), port, _orphan_timeout_s])
+	_save_data()
 
 
 func _reap(r: Dictionary) -> void:
 	var rid := str(r["room_id"])
 	var pid := int(r["pid"])
 	var port := int(r["port"])
-	if pid > 0 and OS.is_process_running(pid):
-		OS.kill(pid)
+	_stop_pid(pid)
 	_rooms.erase(rid)
 	_room_id_by_port.erase(port)
+	_registry.erase(rid)
+	_crashes.erase(rid)
 	_free_port(port)
 	_reaped += 1
 	print("DIR reap code=%s room=%s pid=%d port=%d idle=%ds" %
 			[r["code"], rid, pid, port, _idle_s])
+	_save_data()
 
 
 func _take_port() -> int:
@@ -1549,8 +1918,29 @@ func _load_data() -> void:
 			if int(s.get("exp", 0)) <= now or not _accounts.has(str(s.get("account_id", ""))):
 				continue
 			_sessions[str(token)] = s
-	print("DIRECTORY data loaded accounts=%d sessions=%d path=%s" %
-			[_accounts.size(), _sessions.size(), path])
+	var rooms = doc2.get("rooms", {})
+	if typeof(rooms) == TYPE_DICTIONARY:
+		for rid in rooms.keys():
+			var rr = rooms[rid]
+			if typeof(rr) != TYPE_DICTIONARY:
+				continue
+			var d: Dictionary = rr
+			if int(d.get("port", 0)) <= 0 or str(d.get("code", "")) == "":
+				continue
+			_registry[str(rid)] = {
+				"code": str(d.get("code", "")),
+				"port": int(d.get("port", 0)),
+				"pid": int(d.get("pid", 0)),
+				"expected_players": int(d.get("expected_players", 0)),
+				"autostart_wait": float(d.get("autostart_wait", _autostart_wait_s)),
+				"auto_start": bool(d.get("auto_start", false)),
+				"name": str(d.get("name", "room")),
+				"created_at": int(d.get("created_at", int(Time.get_unix_time_from_system()))),
+				"checkpoint_dir": str(d.get("checkpoint_dir", _checkpoint_dir)),
+				"restored": bool(d.get("restored", false)),
+			}
+	print("DIRECTORY data loaded accounts=%d sessions=%d rooms=%d path=%s" %
+			[_accounts.size(), _sessions.size(), _registry.size(), path])
 
 
 func _save_data() -> void:
@@ -1558,7 +1948,8 @@ func _save_data() -> void:
 	var dir := path.get_base_dir()
 	if dir != "":
 		DirAccess.make_dir_recursive_absolute(dir)
-	var doc := {"version": DATA_VERSION, "accounts": _accounts, "sessions": _sessions}
+	var doc := {"version": DATA_VERSION, "accounts": _accounts, "sessions": _sessions,
+			"rooms": _registry}
 	var tmp := path + ".tmp"
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
@@ -1690,9 +2081,10 @@ func _report(now: int) -> void:
 	if now - _last_report_ms < int(_report_s * 1000.0):
 		return
 	_last_report_ms = now
-	print("DIR t=%.1fs rooms=%d queue=%d parties=%d spawns=%d reaped=%d rss=%.0fMB" %
+	print("DIR t=%.1fs rooms=%d queue=%d parties=%d spawns=%d respawns=%d reaped=%d dead=%d rss=%.0fMB" %
 			[(now - _started_ms) / 1000.0, _ready_room_count(), _queue_people(),
-			_parties.size(), _spawns, _reaped, _rss_mb(OS.get_process_id())])
+			_parties.size(), _spawns, _respawned, _reaped, _dead_rooms,
+			_rss_mb(OS.get_process_id())])
 
 
 func _rss_mb(pid: int) -> float:

@@ -134,11 +134,16 @@ curl -s http://127.0.0.1:8088/rooms
 ```
 
 - 目录 unit 用 `KillMode=control-group`，停止服务会一起停掉它 spawn 的房间进程。
+- **部署/重启对局不会丢**：`systemctl restart spirebreak-directory.service` 会同时停掉目录和
+  所有房间，中断约 **2–5 秒**；新目录读取 `/var/lib/spirebreak/directory.json` 里的房间注册表，
+  用同一 `room_id`、同一端口、同一检查点把比赛重新拉起。客户端在这几秒内显示重连，随后用
+  原 token `RESUME` 回到原局（默认 30 s grace）。
 - 公网地址由 unit 里的 `SPIREBREAK_DIR_PUBLIC_HOST` 决定（默认 `39.102.82.181`）；
   返回给客户端的永远是 `public_host:房间端口`。
 - 改 secret：编辑 `/etc/spirebreak/directory.env` 后
-  `systemctl restart spirebreak-directory.service`。已运行的房间会心跳失败，重启目录不会
-  自动重拉旧房间；停掉目录会连同房间一起停。
+  `systemctl restart spirebreak-directory.service`。房间会用检查点恢复并重新向新目录心跳。
+- **队列不持久化**：目录重启后内存里的 ticket/队伍失效，客户端轮询 `/queue/<ticket>` 得到
+  404 时会回到 IDLE 并提示 “Directory restarted — please queue again”，重新排队即可。
 - 客户端默认目录 `http://127.0.0.1:8088`。公网构建可用
   `-- --directory=http://39.102.82.181:8088`（Web 用 `#directory=http://...`）覆盖。
 - 日志前缀：目录 `DIR`，房间 `SERVER`，房间心跳 `DIRREPORT`。
@@ -148,6 +153,18 @@ curl -s http://127.0.0.1:8088/rooms
 账号、MMR、胜负和最近 20 场历史保存在目录主机的
 **`/var/lib/spirebreak/directory.json`**（systemd `StateDirectory=spirebreak` 创建）。
 写入是原子的（临时文件 + rename），部署脚本只 `mkdir -p` 并保留已有文件，**不会清空**。
+同一个文件里的 `rooms` 是房间注册表，用于目录重启后 adopt/respawn 比赛。
+
+对局检查点保存在 **`/var/lib/spirebreak/rooms/<room_id>.json`**。目录 unit 通过
+`checkpoint_dir=/var/lib/spirebreak/rooms` 把同一路径传给每个房间；`tools/deploy.sh`
+只确保目录存在（`0700`），**从不删除已有检查点**。
+
+- 备份：账号数据是权威数据，建议每次更新前备份 `directory.json`。检查点只是当前对局的
+  临时状态，可随目录一起热备份：`cp -a /var/lib/spirebreak/rooms /path/to/backup/`。
+- 清理：正常情况下 `MATCH_OVER`/回到大厅后房间会自己删除检查点；目录在 orphan 超时、
+  无进程且无检查点、崩溃循环判 dead 时也会清理。不要手工删除正在对局的检查点，否则该局
+  无法在重启后恢复。
+- 队列/队伍不落盘：目录重启后 ticket 失效，需要重新排队（客户端会收到 404 提示）。
 
 备份（建议每次更新/改 secret 前都做一次）：
 
@@ -273,19 +290,23 @@ StandardError=journal
 unit 还设置了 `HOME`、`XDG_DATA_HOME`、`XDG_CONFIG_HOME` 到 `/opt/spirebreak` 下，
 避免 Godot 往 `/root` 写用户数据。`GODOT_SILENCE_ROOT_WARNING=1` 关闭 root 运行提示。
 
-### 5.1 对局检查点与进程重启恢复（可选，默认关闭）
+### 5.1 对局检查点与进程重启恢复
 
-给房间打开检查点后，进程被 SIGKILL / 机器重启，可以在同一端口恢复同一局：
+生产目录 unit 默认打开检查点（`checkpoint_dir=/var/lib/spirebreak/rooms`），所以房间进程
+被 SIGKILL / 目录重启后可以在同一端口恢复同一局。独立 `spirebreak-server.service`
+默认仍关闭；需要时显式加参数：
 
 ```ini
 ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/serve.gd -- \
-  port=27015 room_id=standalone checkpoint_dir=/var/lib/spirebreak/checkpoints \
+  port=27015 room_id=standalone checkpoint_dir=/var/lib/spirebreak/rooms \
   checkpoint_interval=2.0 restore=auto
 ```
 
-- `checkpoint_dir` 为空 = 关闭（默认，行为与之前完全一致）；目录不存在会自动创建。
+- `checkpoint_dir` 为空 = 关闭（独立 server 默认）；目录会自动创建。
 - 每 `checkpoint_interval`（默认 2 s）原子写
-  `/var/lib/spirebreak/checkpoints/<room_id>.json`（临时文件 + rename）。
+  `/var/lib/spirebreak/rooms/<room_id>.json`（临时文件 + rename）。
+- 目录进程会把 `checkpoint_dir` / `checkpoint_interval` 原样传给它的每个房间，因此目录与
+  房间的检查点路径永远一致；`room_id` 不同则文件互不覆盖。
 - `restore=auto`：启动时若文件存在且 `version`/`room_id` 匹配，直接恢复为 `PLAYING`，
   **不重发 MATCH_START**；`restore=0` 强制从大厅开始。
 - 恢复后所有 slot 的 `peer=0`、`disconnected_at=now`，token 保留；客户端在 30 s grace
@@ -294,12 +315,11 @@ ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/serve.gd -
   子效果不恢复；客户端进程重启仍不支持。
 - 文件损坏/版本不符会打印 `SERVER checkpoint restore failed ...` error、删除坏文件并回到
   大厅，不会崩溃。`MATCH_OVER` 或回到大厅时检查点自动删除。
-- 部署时记得让 `/var/lib/spirebreak/checkpoints` 对服务用户可写，并把它放进备份策略
-  （里面是一次性的当前对局状态，不是账号数据）。
-- 目录/快速匹配房间也可以给每个房间传同样的三个参数；`room_id` 不同则文件互不覆盖。
-  详见 `docs/net/ROOMS.md` 的“对局检查点与进程重启恢复”。
-- 回归测试：`godot --headless --path . -s tools/test_checkpoint.gd`（含字段完整性、
-  等价性、继续模拟、kill -9 重启、损坏文件、LOCAL 零影响；约 1 分钟）。
+- 目录管理时：房间崩溃会自动重拉；目录重启会 adopt 存活房间或从检查点 respawn 已死房间；
+  无真人回来的恢复局在 `orphan_timeout`（默认 60 s）后被杀并清理。
+  详见 `docs/net/ROOMS.md` 的“房间注册表与崩溃重拉”。
+- 回归测试：`godot --headless --path . -s tools/test_checkpoint.gd`（房间侧）和
+  `godot --headless --path . -s tools/test_respawn.gd`（目录注册表/重拉/adopt/orphan）。
 
 ---
 

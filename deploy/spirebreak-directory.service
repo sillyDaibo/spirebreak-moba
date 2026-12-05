@@ -25,7 +25,7 @@ StateDirectory=spirebreak
 StateDirectoryMode=0700
 # SPIREBREAK_DIR_SECRET is written by tools/deploy.sh into this file on first install.
 EnvironmentFile=-/etc/spirebreak/directory.env
-ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/directory.gd -- port=${SPIREBREAK_DIR_PORT} public_host=${SPIREBREAK_DIR_PUBLIC_HOST} cap=${SPIREBREAK_DIR_CAP} ports=27016-27020 idle=300 queue_timeout=20 secret=${SPIREBREAK_DIR_SECRET} data=/var/lib/spirebreak/directory.json
+ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/directory.gd -- port=${SPIREBREAK_DIR_PORT} public_host=${SPIREBREAK_DIR_PUBLIC_HOST} cap=${SPIREBREAK_DIR_CAP} ports=27016-27020 idle=300 queue_timeout=20 secret=${SPIREBREAK_DIR_SECRET} data=/var/lib/spirebreak/directory.json checkpoint_dir=/var/lib/spirebreak/rooms checkpoint_interval=2.0 room_stale=6 orphan_timeout=60
 # Control-group kill also stops the room processes this directory spawned.
 KillMode=control-group
 KillSignal=SIGTERM
