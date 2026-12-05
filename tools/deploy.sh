@@ -208,6 +208,11 @@ ssh_run "set -e
 log "ensuring directory state dir (/var/lib/spirebreak)"
 ssh_run "mkdir -p /var/lib/spirebreak && chmod 700 /var/lib/spirebreak"
 ssh_run "if [ -s /var/lib/spirebreak/directory.json ]; then echo 'kept existing /var/lib/spirebreak/directory.json'; else echo 'no directory.json yet (fresh database)'; fi"
+# Match checkpoints survive deployments: never delete them. The directory passes this same
+# path to every room it spawns, so room restarts and directory restarts agree on the files.
+log "ensuring room checkpoint dir (/var/lib/spirebreak/rooms)"
+ssh_run "mkdir -p /var/lib/spirebreak/rooms && chmod 700 /var/lib/spirebreak/rooms"
+ssh_run "echo \"checkpoints: \$(ls -1 /var/lib/spirebreak/rooms 2>/dev/null | wc -l) file(s)\""
 
 has_serve="$(ssh_run "test -f '$APP_DIR/tools/serve.gd' && echo yes || echo no")"
 has_directory="$(ssh_run "test -f '$APP_DIR/tools/directory.gd' && echo yes || echo no")"

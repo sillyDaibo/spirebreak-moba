@@ -29,6 +29,8 @@ var dir_pid := 0
 var dir2_pid := 0
 var _log_seq := 0
 var _logs: Array[String] = []
+var dir_data_a := ""
+var dir_data_b := ""
 
 
 func _initialize() -> void:
@@ -39,13 +41,15 @@ func _initialize() -> void:
 
 func _run() -> void:
 	print("TEST directory proj=%s godot=%s" % [proj, godot])
+	dir_data_a = "/tmp/opencode/dir-test-%d-a.json" % OS.get_process_id()
+	dir_data_b = "/tmp/opencode/dir-test-%d-b.json" % OS.get_process_id()
 	base_url = "http://127.0.0.1:%d" % DIR_PORT
 	var dir_log := _tmp_log("directory-a")
 	dir_pid = _spawn_logged(godot,
 			["--headless", "--path", proj, "-s", "tools/directory.gd", "--",
 			"port=%d" % DIR_PORT, "ports=" + ROOM_PORTS, "cap=3", "idle=%d" % IDLE_S,
 			"queue_timeout=%d" % QUEUE_TIMEOUT_S, "public_host=127.0.0.1",
-			"secret=" + SECRET], dir_log)
+			"data=" + dir_data_a, "secret=" + SECRET], dir_log)
 	if dir_pid <= 0:
 		_fail("could not start directory")
 		_finish()
@@ -177,7 +181,8 @@ func _run() -> void:
 	dir2_pid = _spawn_logged(godot,
 			["--headless", "--path", proj, "-s", "tools/directory.gd", "--",
 			"port=%d" % DIR_PORT_2, "ports=" + ROOM_PORTS_2, "cap=1", "idle=30",
-			"queue_timeout=20", "public_host=127.0.0.1", "secret=" + SECRET],
+			"queue_timeout=20", "public_host=127.0.0.1", "data=" + dir_data_b,
+			"secret=" + SECRET],
 			_tmp_log("directory-b"))
 	var old_base := base_url
 	base_url = "http://127.0.0.1:%d" % DIR_PORT_2
@@ -229,6 +234,9 @@ func _finish() -> void:
 	for pid in [dir_pid, dir2_pid]:
 		if int(pid) > 0 and _alive(int(pid)):
 			OS.kill(int(pid))
+	for path in [dir_data_a, dir_data_b]:
+		if path != "" and FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
 	if failures.is_empty():
 		print("TEST_DIRECTORY PASS")
 		quit(0)

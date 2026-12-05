@@ -588,11 +588,14 @@ func _poll_ticket() -> void:
 	directory.poll_queue(_ticket, _on_ticket)
 
 
-func _on_ticket(ok: bool, data: Dictionary, _code: int) -> void:
+func _on_ticket(ok: bool, data: Dictionary, code: int) -> void:
 	if not ok:
 		_ticket = ""
 		queue_btn.text = "QUICK MATCH"
-		status.text = "Queue ticket expired"
+		if code == 404:
+			status.text = "Directory restarted — please queue again"
+		else:
+			status.text = "Queue ticket expired"
 		return
 	var state := str(data.get("state", ""))
 	if state == "waiting":

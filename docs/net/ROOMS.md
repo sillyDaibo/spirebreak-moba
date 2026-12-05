@@ -19,6 +19,7 @@ client ──UDP/ENet──> room (27016..27020)
 | `scenes/room_browser.tscn` / `scripts/ui/room_browser.gd` | 房间列表 / QUICK MATCH / PARTY / CREATE ROOM / JOIN BY CODE / DIRECT IP / 账号 / TOP 20 |
 | `scripts/net/join_ticket.gd` | 目录与房间共享的 HMAC join_ticket 编解码 / 校验 |
 | `tools/test_directory.gd` | 目录 + 快速匹配 + 回收 + 容量的端到端测试 |
+| `tools/test_respawn.gd` | 注册表持久化、kill -9 重拉、目录 adopt/重启、崩溃循环、orphan 超时 |
 | `tools/test_party.gd` | 组队、成组匹配、分队、join_ticket、老客户端回归、10 人整局 |
 | `tools/test_accounts.gd` | 注册/登录/安全、MMR、历史、重启、损坏文件、MMR 撮合、游客、10 人整局 |
 
@@ -36,6 +37,13 @@ godot --headless --path /opt/spirebreak -s tools/directory.gd -- \
   它同时用于 `/internal/*`、join_ticket 的 HMAC 和账号 session。
 - `party_ttl=900`：队伍 15 分钟没有任何活动自动解散。`GET /parties/<code>` 也算活动
   （客户端每 2 s 轮询），所以只有崩溃/退出的队伍会到期。
+- `checkpoint_dir=`：房间检查点目录；目录进程会把它原样传给每个房间，目录与房间无需分别
+  配置。为空（默认）时房间不写检查点，也就不支持崩溃重拉。
+- `checkpoint_interval=2.0`：传给房间的检查点写盘周期（秒）。测试会用 0.5。
+- `room_stale=6`：超过该秒数没有 `/internal/room` 心跳就视为失联；失联房间的进程若仍
+  存活会先被 kill，再从检查点重拉。
+- `orphan_timeout=60`：恢复出来的 `PLAYING` 房间连续该秒数没有任何真人（心跳
+  `humans==0`）就被杀掉、删除检查点并释放端口，避免纯 bot 局长期占内存。
 - `queue_timeout=20`：最早等待组超过该秒数后强制开局（人数可以少于 10）。
 - `autostart_wait=10`：快速匹配房间在第一个真人进入后等多久仍不满 `expected_players`
   就自动开局。
@@ -44,7 +52,7 @@ godot --headless --path /opt/spirebreak -s tools/directory.gd -- \
   认证限速与锁定时长（生产默认值，测试可覆盖）。
 - `tiebreak=0` / `sudden_death=0`：可选地透传给房间（0 = 使用 `match_config.tres`），
   主要给测试和调参用。
-- 房间、queue、party 仍在内存；账号、MMR、历史、session 持久化。
+- 房间进程注册表会随账号数据持久化到 `--data`；queue、party、ticket 仍在内存。
 - 日志前缀：`DIR ...`。
 
 ## 房间选项（新增）
@@ -66,6 +74,58 @@ godot --headless --path . -s tools/serve.gd -- \
 - `restore=auto|0`：`auto`（默认）启动时若发现本房间的检查点就恢复同一局；`0` 强制从
   大厅开始（检查点文件保留，下一局会覆盖）。
 - 日志前缀：`SERVER ...`、`DIRREPORT ...`。
+
+## 房间注册表与崩溃重拉
+
+目录的 `--data` JSON 在账号之外新增 `rooms`，与账号共用同一次原子写（临时文件 +
+rename），因此目录自己的进程被 SIGKILL 也不会丢房间记录：
+
+```json
+{"version": 1, "accounts": {}, "sessions": {},
+ "rooms": {
+   "ab12-1f3e": {
+     "code": "ab12", "port": 27016, "pid": 4242,
+     "expected_players": 3, "autostart_wait": 10.0, "auto_start": true,
+     "name": "quick match", "created_at": 1796450000,
+     "checkpoint_dir": "/var/lib/spirebreak/rooms", "restored": false
+   }
+ }}
+```
+
+- `POST /internal/room`（heartbeat）与 `/internal/room-ready` 都会刷新注册表里的
+  `pid/port/code`；spawn / ready / 回收 / 判 dead 时立即落盘。
+- `/rooms` 的每项额外带 `status`：`spawning`、`adopting`、`live`。它只是可观测字段，
+  客户端不需要依赖。
+
+### 状态机
+
+```
+spawning ──ready──> live ──heartbeat>room_stale──> stale ──respawn──> respawning ──ready──> live
+    │                 │                                                        │
+    │                 └──idle(lobby,0 players)──> (removed)                    └──timeout──> dead
+    └──spawn timeout──> stale ...                                    (4 crashes / port conflict / no checkpoint)
+
+adopting ──heartbeat<=6s──> live
+    └──no heartbeat──> stale (kill pid, then respawn or drop)
+```
+
+- **目录启动**：`_load_data()` 读出 `rooms` 后执行 `_recover_rooms()`：
+  - 进程仍存活（`kill -0` 且非 zombie）→ 进入 `adopting`，等最多 6 s 的 heartbeat；
+    确认前 `ready=false`、不展示、也**不会再 spawn**。确认后转 `live`，`/rooms` 恢复展示。
+  - 进程已死且 `<checkpoint_dir>/<room_id>.json` 存在 → 用原 `room_id`、原 `port`、原
+    `code`、注册表里的 `expected_players/autostart_wait` 重新 spawn，`restore=auto`。
+  - 进程已死且没有检查点 → 从注册表删除。
+  - 原端口被别的进程占用（绑定探测失败）→ 记 error，房间不恢复，也**不抢端口**。
+  - 启动日志：`DIR recover rooms=.. adopted=.. respawned=.. dropped=..`。
+- **崩溃重拉**：heartbeat 超过 `room_stale` 秒视为失联；若 pid 仍存活先 `OS.kill`，再按
+  上面的规则从检查点重拉。只对 `PLAYING`、注册表 `restored=true` 或磁盘上仍有检查点的
+  房间执行；没有检查点的 LOBBY 空房仍按 `idle` 回收。
+- **崩溃循环保护**：60 s 内连续崩溃 4 次（即完成 3 次重拉后仍然崩）→ 标记 `dead`、
+  kill 进程、释放端口、从 `/rooms` 和注册表删除，并打印 `DIRECTORY ... marked dead` error。
+- **orphan 超时**：恢复出来的房间若 `orphan_timeout` 秒内没有任何真人（心跳
+  `humans==0` 且 `state=PLAYING`）→ kill、删除检查点、释放端口、删除注册表项。
+- 重拉/adopt 都不会在同一端口上再起一个重复进程：adopt 路径在确认前只等待心跳，重拉前
+  先确认旧 pid 已死且端口可绑定。
 
 ## 对局检查点与进程重启恢复
 
@@ -114,7 +174,7 @@ godot --headless --path . -s tools/serve.gd -- \
 | GET | `/auth/me` | Bearer → `{"account":{id,name,mmr,wins,losses}}`；无/坏 token → 401 |
 | GET | `/leaderboard?limit=20` | `{"players":[{rank,name,mmr,wins,losses}]}`，按 MMR、胜场、名字排序 |
 | GET | `/history` | Bearer → `{"matches":[{ts,winner,team,mmr_before,mmr_after,delta,room}]}`，最近 20 场，新在前 |
-| GET | `/rooms` | `{"capacity":4,"rooms":[{"code","host","port","players","humans","state","rss_mb","age_s"}]}` |
+| GET | `/rooms` | `{"capacity":4,"rooms":[{"code","host","port","players","humans","state","status","rss_mb","age_s"}]}`；`status=spawning\|adopting\|live` |
 | POST | `/rooms` | body `{"name":"..."}` → 201 `{"code","host","port"}`；503 `capacity` / `no_port` |
 | POST | `/queue` | body `{"name":"...","client_id":"..."}`，可带 Bearer → 200 `{"ticket":"<32hex>","position":1,"eta_s":20}` |
 | GET | `/queue/<ticket>` | `waiting` / `matched`（含 `room`、`team`、`join_ticket`）/ `expired`；未知 ticket → 404 |
@@ -129,9 +189,10 @@ godot --headless --path . -s tools/serve.gd -- \
 | POST | `/internal/room` | `{"room_id","port","players","humans","state","secret"}` → `{"ok":true,"reap":bool}` |
 | POST | `/internal/result` | `{"room_id","secret","winner":0\|1,"players":[{"key","team"}],"duration_s":N}` → `{"ok":true,"updated":N,"mmr":[{"key","before","after"}]}`；同一报告重复提交返回 `"duplicate":true` 且不再改分 |
 
-- 房间只有收到 `/internal/room-ready` 后才出现在 `/rooms`；10 s 没心跳从列表移除（进程留给回收）。
+- 房间只有收到 `/internal/room-ready` 后才出现在 `/rooms`；超过 `room_stale` 秒没心跳从
+  列表移除（随后会尝试重拉或回收）。adopt 中的房间要等一次 heartbeat 才重新展示。
 - 回收：`players == 0` 且 `state` 为 `LOBBY`/`POST_MATCH` 连续超过 `idle` 秒 → kill 并释放端口；
-  `PLAYING` 永不回收。
+  `PLAYING` 永不按空闲回收（但恢复出来的无真人房间受 `orphan_timeout` 约束）。
 - 队列每秒 tick。排队元素是 **组**：solo 是 1 人组，队伍是 2–5 人组，绝不拆队。
   以最早入队的组为 **MMR 锚点**，只挑选平均分满足
   `|group_mmr - anchor_mmr| <= 100 + 100 * floor(wait_s / 10)`（上限 1000）的组；
