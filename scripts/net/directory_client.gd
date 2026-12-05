@@ -55,6 +55,40 @@ func health(cb: Callable = Callable()) -> void:
 	_enqueue(HTTPClient.METHOD_GET, "/health", "", cb)
 
 
+# ---------------- parties ----------------
+
+func create_party(name: String, client_id: String, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_POST, "/parties",
+			JSON.stringify({"name": name, "client_id": client_id}), cb)
+
+
+func join_party(code: String, name: String, client_id: String, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_POST, "/parties/join",
+			JSON.stringify({"code": code, "name": name, "client_id": client_id}), cb)
+
+
+## `client_id` asks the directory for this member's team / join_ticket once matched.
+func get_party(code: String, client_id: String, cb: Callable = Callable()) -> void:
+	var path := "/parties/" + code.uri_encode()
+	if client_id != "":
+		path += "?client_id=" + client_id.uri_encode()
+	_enqueue(HTTPClient.METHOD_GET, path, "", cb)
+
+
+func leave_party(code: String, client_id: String, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_DELETE,
+			"/parties/%s/members/%s" % [code.uri_encode(), client_id.uri_encode()], "", cb)
+
+
+func queue_party(code: String, client_id: String, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_POST, "/parties/" + code.uri_encode() + "/queue",
+			JSON.stringify({"client_id": client_id}), cb)
+
+
+func cancel_party_queue(code: String, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_DELETE, "/parties/" + code.uri_encode() + "/queue", "", cb)
+
+
 func _enqueue(method: int, path: String, body: String, cb: Callable) -> void:
 	_jobs.append({"method": method, "path": path, "body": body, "cb": cb})
 	_pump()

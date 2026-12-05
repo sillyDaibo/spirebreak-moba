@@ -80,6 +80,11 @@ var is_host := false
 ## Directory room code ("" for a direct IP connection). Set by the room browser; the protocol
 ## is unchanged, so this is display-only metadata owned by the client UI.
 var room_code := ""
+## Opaque directory match ticket (party / solo quick match). When set, the next fresh
+## connection sends JOIN before HELLO so the room reserves the assigned team half.
+var join_ticket := ""
+## Team the directory assigned (0/1, -1 = none). Display only; the room owns the slot.
+var join_team := -1
 ## u32 session token from WELCOME; required to RESUME after a mid-match disconnect.
 var resume_token := 0
 
@@ -256,6 +261,7 @@ func _open_connection(hostname: String, port_number: int) -> int:
 ## Idempotent, re-entrant. During poll() it only records the request.
 func disconnect_from() -> void:
 	_closing = true
+	clear_join_ticket()
 	_request_teardown("disconnect", false)
 
 
@@ -399,6 +405,10 @@ func _on_connected() -> void:
 		_resume_sent_ms = Time.get_ticks_msec()
 		return
 	logged.emit("net: connected to %s:%d" % [host, port])
+	# JOIN must reach the room before HELLO; both are reliable, so order is preserved. The
+	# lobby scene sends HELLO after `connected`, which keeps the old flow unchanged.
+	if join_ticket != "":
+		send_join(join_ticket)
 	connected.emit()
 	if auto_play:
 		send_hello(NAME)
@@ -541,6 +551,18 @@ func reconnect_seconds_left() -> int:
 
 # ---------------- lobby uplink ----------------
 
+## Opaque directory match ticket; the room validates it and reserves the team half.
+func send_join(ticket: String) -> int:
+	if ticket == "":
+		return ERR_INVALID_PARAMETER
+	return _send(NetProtocol.encode_join(ticket), true)
+
+
+func clear_join_ticket() -> void:
+	join_ticket = ""
+	join_team = -1
+
+
 func send_hello(name := NAME) -> int:
 	var raw := name.to_utf8_buffer()
 	var n := mini(raw.size(), 255)
@@ -668,6 +690,9 @@ func _decode_welcome(packet: PackedByteArray, off: int) -> void:
 	slot = int(info["slot"])
 	is_host = bool(info["is_host"])
 	resume_token = int(info["token"])
+	# The room accepted the ticket and assigned a slot; a later manual connect must not
+	# replay a stale team reservation.
+	clear_join_ticket()
 	logged.emit("net: welcome player=%d slot=%d host=%s" % [player_id, slot, str(is_host)])
 
 
@@ -706,6 +731,8 @@ func _decode_reject(packet: PackedByteArray, off: int) -> void:
 	if packet.size() < off + 3:
 		return
 	var code := packet.decode_u8(off + 2)
+	if code == NetProtocol.REJECT_BAD_TICKET:
+		clear_join_ticket()
 	logged.emit("net: rejected code=%d" % code)
 	rejected.emit(code)
 

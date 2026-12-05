@@ -231,6 +231,7 @@ func _on_rejected(code: int) -> void:
 		2: "Version mismatch",
 		3: "Only the host can start",
 		4: "Match in progress — please wait",
+		5: "Match ticket rejected",
 	}
 	status.text = "Rejected: " + str(why.get(code, "code %d" % code))
 	connect_btn.disabled = false

@@ -78,6 +78,7 @@ func _on_online() -> void:
 	var client := NetClient.ensure(get_tree().root)
 	client.auto_play = false
 	client.room_code = ""
+	client.clear_join_ticket()
 	get_tree().call_deferred("change_scene_to_file", "res://scenes/room_browser.tscn")
 
 
@@ -102,6 +103,7 @@ func _maybe_cli_connect() -> void:
 
 func _start_cli_connect() -> void:
 	var client := NetClient.ensure(get_tree().root)
+	client.clear_join_ticket()
 	client.auto_join(_cli_hero)
 	client.connect_to(_cli_host, _cli_port)
 

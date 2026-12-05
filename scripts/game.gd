@@ -14,6 +14,9 @@ var version := "0.5"
 ## Persisted room-browser settings (same user://settings.cfg as the audio sliders).
 var net_directory := ""
 var player_name := ""
+## Persistent anonymous identity (32 hex chars). Binds party membership and queue tickets;
+## Phase 4 will replace it with an account id but keeps the HTTP field name `client_id`.
+var client_id := ""
 var sfx_volume := 1.0
 ## Fresh installs start the music at 25% (slider position); a saved setting always wins.
 var music_volume := 0.25
@@ -53,6 +56,10 @@ func _load_settings() -> void:
 		music_volume = float(cfg.get_value("audio", "music", music_volume))
 		net_directory = str(cfg.get_value("net", "directory", net_directory))
 		player_name = str(cfg.get_value("net", "player_name", player_name))
+		client_id = str(cfg.get_value("net", "client_id", client_id))
+	if client_id == "":
+		client_id = _new_client_id()
+		_save_settings()
 
 
 func _save_settings() -> void:
@@ -61,6 +68,7 @@ func _save_settings() -> void:
 	cfg.set_value("audio", "music", music_volume)
 	cfg.set_value("net", "directory", net_directory)
 	cfg.set_value("net", "player_name", player_name)
+	cfg.set_value("net", "client_id", client_id)
 	cfg.save(SETTINGS_PATH)
 
 
@@ -84,6 +92,12 @@ func set_net_directory(url: String) -> void:
 func set_player_name(name: String) -> void:
 	player_name = name
 	_save_settings()
+
+
+## 32 lowercase hex chars from 16 random bytes.
+func _new_client_id() -> String:
+	var crypto := Crypto.new()
+	return crypto.generate_random_bytes(16).hex_encode()
 
 
 func _apply_volume() -> void:

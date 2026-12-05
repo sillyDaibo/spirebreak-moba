@@ -67,6 +67,8 @@ func _initialize() -> void:
 	server.reconnect_grace = maxf(0.0, float(opts["grace"]))
 	server.expected_players = maxi(0, int(opts["expected_players"]))
 	server.autostart_wait = maxf(0.0, float(opts["autostart_wait"]))
+	server.secret = str(opts["secret"])
+	server.room_id = str(opts["room_id"])
 	_tiebreak = float(opts["tiebreak"])
 	_sudden_death = float(opts["sudden_death"])
 	root.add_child(server)
