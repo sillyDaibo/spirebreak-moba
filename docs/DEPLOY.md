@@ -3,11 +3,15 @@
 本文覆盖从零部署、日常更新、回滚、日志、故障排查、压测和资源基线。
 目标机：Ubuntu 24.04 / 2 vCPU / 约 1.6 GB RAM，无显示器，Godot 必须 `--headless`。
 
-- 游戏端口：**27015/udp（ENet）**
+- 目录端口：**8088/tcp（HTTP）**
+- 房间端口：**27016-27020/udp（ENet）**；手工直连仍可用 27015/udp
 - 应用目录：`/opt/spirebreak`
 - Godot：`/opt/godot/godot`（官方 4.7.2 Linux x86_64 构建）
-- 服务单元：`/etc/systemd/system/spirebreak-server.service`
+- 服务单元：`/etc/systemd/system/spirebreak-server.service`（单房间/手工直连）
+  和 `/etc/systemd/system/spirebreak-directory.service`（目录 + 快速匹配）
+- 目录密钥：`/etc/spirebreak/directory.env` 里的 `SPIREBREAK_DIR_SECRET`
 - 部署包：`dist/spirebreak-server.tar.gz`（源码 + `.import` 元数据，不含 `.godot/`）
+- 目录/队列 API 与房间码细节：`docs/net/ROOMS.md`
 
 > 目标机上的 `8080`、`7890-7893`、`8317`、`9999` 属于其他服务，部署脚本不会碰它们。
 > 不要修改防火墙/sshd，也不要在目标机上做 `apt upgrade`。
@@ -76,11 +80,13 @@ tools/deploy.sh
 5. `rsync -az --delete` 到 `/opt/spirebreak`，保留服务端生成的
    `.godot/`、`.local/`、`.config/`、`.cache/`。
 6. 首次 `godot --headless --path /opt/spirebreak --import`（生成 `.godot/`）。
-7. 安装并 `systemctl enable spirebreak-server.service`。
-8. 如果 `tools/serve.gd` 已存在，`systemctl restart`；否则只安装 unit、不启动。
-   unit 同时带 `ConditionPathExists=/opt/spirebreak/tools/serve.gd`，所以即使已 enable，
-   在 B workstream 尚未合入时开机也会直接跳过，不会形成崩溃重启循环。
-9. 输出 `systemctl is-active`、`ss -lun`、journal 尾部、`free -m`、`df -h`。
+7. 安装并 `systemctl enable spirebreak-server.service` 和
+   `spirebreak-directory.service`（两个 unit 都带 `ConditionPathExists`，入口缺失时跳过）。
+8. 首次安装目录时生成 `/etc/spirebreak/directory.env`（随机 16 字节 secret，权限 600）；
+   已存在则保留，不覆盖。
+9. 如果 `tools/serve.gd` / `tools/directory.gd` 已存在，分别 `systemctl restart`；
+   否则只安装 unit、不启动。
+10. 输出两个服务的 `is-active`、`ss` 监听、目录 `/health`、journal 尾部、`free -m`、`df -h`。
 
 常用参数：
 
@@ -113,6 +119,29 @@ tools/deploy.sh --smoke           # 部署后跑一次 sim_match（seed=1, limit
 6.5M  /opt/spirebreak       # 代码 + 资源
 2.5M  /opt/spirebreak/.godot
 ```
+
+### 2.2 目录服务与快速匹配
+
+`spirebreak-directory.service` 监听 **8088/tcp**，每个房间是一个独立的
+`tools/serve.gd` 子进程（端口池 **27016-27020/udp**，默认最多 4 个房间）。
+云安全组需要放行 `8088/tcp` 和 `27016-27020/udp`；本机不改防火墙。
+
+```bash
+systemctl status spirebreak-directory.service
+journalctl -u spirebreak-directory.service -n 50 --no-pager
+curl -s http://127.0.0.1:8088/health
+curl -s http://127.0.0.1:8088/rooms
+```
+
+- 目录 unit 用 `KillMode=control-group`，停止服务会一起停掉它 spawn 的房间进程。
+- 公网地址由 unit 里的 `SPIREBREAK_DIR_PUBLIC_HOST` 决定（默认 `39.102.82.181`）；
+  返回给客户端的永远是 `public_host:房间端口`。
+- 改 secret：编辑 `/etc/spirebreak/directory.env` 后
+  `systemctl restart spirebreak-directory.service`。已运行的房间会心跳失败，重启目录不会
+  自动重拉旧房间；停掉目录会连同房间一起停。
+- 客户端默认目录 `http://127.0.0.1:8088`。公网构建可用
+  `-- --directory=http://39.102.82.181:8088`（Web 用 `#directory=http://...`）覆盖。
+- 日志前缀：目录 `DIR`，房间 `SERVER`，房间心跳 `DIRREPORT`。
 
 ---
 
@@ -408,7 +437,9 @@ ssh root@39.102.82.181 'free -m; dmesg -T | grep -i oom | tail'
 - `android/`、`icon-drafts/`
 - `*.apk`、`*.aab`、`*.zip`
 
-保留 `docs/net/` 契约、全部 `scripts/`、`data/`、`scenes/`、`tools/`、`audio/`、`assets/icon/`。
+保留 `docs/net/` 契约、全部 `scripts/`、`data/`、`scenes/`、`tools/`、`audio/`、`assets/icon/`，
+以及 `deploy/spirebreak-server.service`、`deploy/spirebreak-directory.service`、
+`deploy/directory.env.example`。导出脚本会逐项校验这三个部署资产确实在包里。
 本次包大小 **2.66 MB**（未压缩 3.4 MB），远低于 40 MB 上限。脚本会拒绝包含被排除目录的包，
 并在超过 `MAX_MB` 时报错。
 

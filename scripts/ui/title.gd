@@ -74,10 +74,11 @@ func _ready() -> void:
 
 func _on_online() -> void:
 	Sfx.play("click", -4.0)
-	# net: the lobby lives on its own scene; NetClient itself is parented to /root.
+	# net: room browser first; DIRECT IP inside it opens the old manual lobby.
 	var client := NetClient.ensure(get_tree().root)
 	client.auto_play = false
-	get_tree().call_deferred("change_scene_to_file", "res://scenes/net_lobby.tscn")
+	client.room_code = ""
+	get_tree().call_deferred("change_scene_to_file", "res://scenes/room_browser.tscn")
 
 
 func _maybe_cli_connect() -> void:

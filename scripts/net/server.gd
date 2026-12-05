@@ -54,6 +54,10 @@ var server_name := "Spirebreak"
 var sim_substeps := 1
 ## Seconds a disconnected player may RESUME its slot during PLAYING (0 = no reconnect).
 var reconnect_grace := 30.0
+## Quick-match rooms: start when this many humans joined, or after autostart_wait seconds.
+## 0 disables auto-start (manual host START / all-ready keeps working).
+var expected_players := 0
+var autostart_wait := 10.0
 ## Test-only artificial link latency in ms (default 0). Incoming peer packets and outgoing
 ## sends are both held this long, which makes the server look like a real remote host.
 var latency_ms := 0
@@ -99,6 +103,8 @@ var last_match_summary := ""
 
 var _post_timer := 0.0
 var _match_start_ms := 0
+## Unix ms when the first human joined the current lobby (0 = empty); used by auto-start.
+var _first_human_ms := 0
 ## peer_id -> unix ms at which a rejected peer is disconnected (lets the REJECT flush first).
 var _kick_at := {}
 ## Peers accepted during POST_MATCH whose WELCOME/LOBBY is deferred until the next lobby.
@@ -154,6 +160,8 @@ func _process(delta: float) -> void:
 				_resume_wait_at.erase(id)
 				_reject_resume_wait(int(id))
 	_check_grace()
+	if state == State.LOBBY:
+		_check_expected_start()
 	if state == State.POST_MATCH:
 		_post_timer -= delta
 		if _post_timer <= 0.0:
@@ -205,6 +213,8 @@ func _claim_slot(slot: int, id: int) -> void:
 	slots[slot]["disconnected_at"] = 0
 	peers[id] = slot
 	clients_ever += 1
+	if state == State.LOBBY and _first_human_ms == 0:
+		_first_human_ms = Time.get_ticks_msec()
 
 
 func _on_peer_disconnected(id: int) -> void:
@@ -234,6 +244,8 @@ func _on_peer_disconnected(id: int) -> void:
 		# Lobby or post-match: the slot is free for the next connection immediately.
 		_clear_slot(slot)
 		if state == State.LOBBY:
+			if _human_count() == 0:
+				_first_human_ms = 0
 			_broadcast_lobby()
 
 
@@ -321,6 +333,15 @@ func _human_count() -> int:
 		if int(s["peer"]) != 0:
 			n += 1
 	return n
+
+
+## Public getters for external reporters (directory heartbeat).
+func human_count() -> int:
+	return _human_count()
+
+
+func room_state_name() -> String:
+	return state_name()
 
 
 # ---------------- packet dispatch ----------------
@@ -587,7 +608,29 @@ func _maybe_auto_start() -> void:
 		humans += 1
 		if bool(s["ready"]):
 			ready += 1
+	# Quick-match rooms wait for the expected head count; one early READY must not start a
+	# half-empty match while the other matched players are still connecting.
+	if expected_players > 0 and humans < expected_players:
+		return
 	if humans > 0 and ready == humans:
+		_start_match()
+
+
+## Quick-match rooms: start as soon as `expected_players` humans are in, or after
+## `autostart_wait` seconds from the first join. Goes through the same _start_match() path
+## as host START, so lineup/bot filling rules stay in one place.
+func _check_expected_start() -> void:
+	if expected_players <= 0 or state != State.LOBBY or room != null:
+		return
+	var humans := _human_count()
+	if humans == 0:
+		_first_human_ms = 0
+		return
+	var now := Time.get_ticks_msec()
+	if _first_human_ms == 0:
+		_first_human_ms = now
+	if humans >= expected_players \
+			or now - _first_human_ms >= int(autostart_wait * 1000.0):
 		_start_match()
 
 
@@ -731,6 +774,7 @@ func _return_to_lobby() -> void:
 		room = null
 	state = State.LOBBY
 	_reset_lobby_slots()
+	_first_human_ms = Time.get_ticks_msec() if _human_count() > 0 else 0
 	# Peers that connected during the post-match window now get their WELCOME and the LOBBY.
 	for pid in _pending_welcome.keys():
 		var id := int(pid)

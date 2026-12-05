@@ -77,6 +77,9 @@ var online := false
 var player_id := 0
 var slot := -1
 var is_host := false
+## Directory room code ("" for a direct IP connection). Set by the room browser; the protocol
+## is unchanged, so this is display-only metadata owned by the client UI.
+var room_code := ""
 ## u32 session token from WELCOME; required to RESUME after a mid-match disconnect.
 var resume_token := 0
 

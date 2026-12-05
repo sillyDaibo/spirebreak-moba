@@ -11,6 +11,9 @@ const CONFIG_PATH := "res://data/match_config.tres"
 
 var title := "Spirebreak"
 var version := "0.5"
+## Persisted room-browser settings (same user://settings.cfg as the audio sliders).
+var net_directory := ""
+var player_name := ""
 var sfx_volume := 1.0
 ## Fresh installs start the music at 25% (slider position); a saved setting always wins.
 var music_volume := 0.25
@@ -48,12 +51,16 @@ func _load_settings() -> void:
 	if cfg.load(SETTINGS_PATH) == OK:
 		sfx_volume = float(cfg.get_value("audio", "sfx", sfx_volume))
 		music_volume = float(cfg.get_value("audio", "music", music_volume))
+		net_directory = str(cfg.get_value("net", "directory", net_directory))
+		player_name = str(cfg.get_value("net", "player_name", player_name))
 
 
 func _save_settings() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("audio", "sfx", sfx_volume)
 	cfg.set_value("audio", "music", music_volume)
+	cfg.set_value("net", "directory", net_directory)
+	cfg.set_value("net", "player_name", player_name)
 	cfg.save(SETTINGS_PATH)
 
 
@@ -66,6 +73,16 @@ func set_sfx_volume(v: float) -> void:
 func set_music_volume(v: float) -> void:
 	music_volume = clampf(v, 0.0, 1.0)
 	_apply_volume()
+	_save_settings()
+
+
+func set_net_directory(url: String) -> void:
+	net_directory = url
+	_save_settings()
+
+
+func set_player_name(name: String) -> void:
+	player_name = name
 	_save_settings()
 
 

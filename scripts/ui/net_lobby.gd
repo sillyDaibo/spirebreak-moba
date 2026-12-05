@@ -6,6 +6,7 @@ const HERO_RANDOM := 255
 
 var client: NetClient = null
 var status: Label
+var room_label: Label
 var address: LineEdit
 var connect_btn: Button
 var slot_labels: Array[Label] = []
@@ -84,9 +85,17 @@ func _build_ui() -> void:
 	col.add_theme_constant_override("separation", 10)
 	margin.add_child(col)
 
+	var title_row := HBoxContainer.new()
+	title_row.add_theme_constant_override("separation", 16)
+	col.add_child(title_row)
 	var title := MatchHud.make_label("ONLINE LOBBY", 42, Color("ffd36b"))
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
-	col.add_child(title)
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title_row.add_child(title)
+	# net: room code comes from DirectoryClient (display metadata only; protocol unchanged).
+	room_label = MatchHud.make_label("", 22, Color("7cc0ff"))
+	room_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	title_row.add_child(room_label)
 
 	var conn := HBoxContainer.new()
 	conn.add_theme_constant_override("separation", 10)
@@ -276,6 +285,8 @@ func _on_start() -> void:
 func _refresh() -> void:
 	if client == null:
 		return
+	if room_label != null:
+		room_label.text = ("ROOM " + client.room_code.to_upper()) if client.room_code != "" else ""
 	var by_slot: Dictionary = client.lobby.get("by_slot", {})
 	for i in slot_labels.size():
 		var lbl := slot_labels[i]
