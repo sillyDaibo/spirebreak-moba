@@ -26,6 +26,19 @@ var join_code_btn: Button
 var refresh_btn: Button
 var directory_input: LineEdit
 
+var account_btn: Button
+var account_hint: Label
+var auth_overlay: Control
+var auth_user: LineEdit
+var auth_pass: LineEdit
+var auth_status: Label
+var auth_login_btn: Button
+var auth_register_btn: Button
+var auth_logout_btn: Button
+var lb_overlay: Control
+var lb_list: VBoxContainer
+var lb_status: Label
+
 var party_idle_box: VBoxContainer
 var party_active_box: VBoxContainer
 var party_code_input: LineEdit
@@ -61,10 +74,15 @@ func _ready() -> void:
 	directory = DirectoryClient.new()
 	directory.name = "DirectoryClient"
 	directory.set_base_url(_directory_url())
+	var game := get_node_or_null("/root/Game")
+	if game != null:
+		directory.set_session(str(game.get("session")))
 	add_child(directory)
 	_build_ui()
 	_refresh_rooms()
 	_next_refresh_ms = Time.get_ticks_msec() + REFRESH_MS
+	if directory.auth_token != "":
+		directory.auth_me(_on_auth_me_boot)
 
 
 func _exit_tree() -> void:
@@ -95,6 +113,9 @@ func _directory_url() -> String:
 func _player_name() -> String:
 	var game := get_node_or_null("/root/Game")
 	if game != null:
+		var acct := str(game.get("account_name")).strip_edges()
+		if acct != "":
+			return acct
 		var saved := str(game.get("player_name")).strip_edges()
 		if saved != "":
 			return saved
@@ -140,6 +161,22 @@ func _build_ui() -> void:
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(title)
+	var acct_box := VBoxContainer.new()
+	acct_box.add_theme_constant_override("separation", 0)
+	head.add_child(acct_box)
+	account_btn = MatchHud.make_button("Guest", Color("2b3a57"), 210.0)
+	account_btn.custom_minimum_size = Vector2(210, 36)
+	account_btn.add_theme_font_size_override("font_size", 17)
+	account_btn.pressed.connect(_open_auth)
+	acct_box.add_child(account_btn)
+	account_hint = MatchHud.make_label("Guest: MMR not saved", 12, Color(1, 1, 1, 0.5))
+	account_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	acct_box.add_child(account_hint)
+	var top_btn := MatchHud.make_button("TOP 20", Color("6b3fb0"), 110.0)
+	top_btn.custom_minimum_size = Vector2(110, 46)
+	top_btn.add_theme_font_size_override("font_size", 17)
+	top_btn.pressed.connect(_open_leaderboard)
+	head.add_child(top_btn)
 	var direct := MatchHud.make_button("DIRECT IP", Color("3d4a6b"), 170.0)
 	direct.custom_minimum_size = Vector2(170, 46)
 	direct.add_theme_font_size_override("font_size", 20)
@@ -305,6 +342,121 @@ func _build_ui() -> void:
 	status.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	col.add_child(status)
+	_build_auth_ui()
+	_build_leaderboard_ui()
+	_refresh_account_label({})
+
+
+func _build_auth_ui() -> void:
+	auth_overlay = ColorRect.new()
+	(auth_overlay as ColorRect).color = Color(0.02, 0.03, 0.06, 0.82)
+	auth_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	auth_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	auth_overlay.visible = false
+	add_child(auth_overlay)
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	auth_overlay.add_child(center)
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(440, 0)
+	var margin := MarginContainer.new()
+	for side in ["left", "right", "top", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 22)
+	panel.add_child(margin)
+	center.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	margin.add_child(box)
+	var title := MatchHud.make_label("ACCOUNT", 30, Color("ffd36b"))
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	box.add_child(title)
+	var note := MatchHud.make_label("Password stays on this device (PBKDF2).",
+			14, Color(1, 1, 1, 0.55))
+	note.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	box.add_child(note)
+	var user_head := MatchHud.make_label("USERNAME", 14, Color(1, 1, 1, 0.65))
+	user_head.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	box.add_child(user_head)
+	auth_user = LineEdit.new()
+	auth_user.custom_minimum_size = Vector2(390, 42)
+	auth_user.max_length = 16
+	auth_user.placeholder_text = "3-16 chars: a-z 0-9 _"
+	auth_user.add_theme_font_size_override("font_size", 20)
+	box.add_child(auth_user)
+	var pass_head := MatchHud.make_label("PASSWORD", 14, Color(1, 1, 1, 0.65))
+	pass_head.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	box.add_child(pass_head)
+	auth_pass = LineEdit.new()
+	auth_pass.custom_minimum_size = Vector2(390, 42)
+	auth_pass.secret = true
+	auth_pass.placeholder_text = "at least 6 characters"
+	auth_pass.add_theme_font_size_override("font_size", 20)
+	auth_pass.text_submitted.connect(func(_t: String) -> void: _on_auth_login())
+	box.add_child(auth_pass)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	box.add_child(row)
+	auth_login_btn = MatchHud.make_button("LOGIN", Color("2f9d5a"), 170.0)
+	auth_login_btn.custom_minimum_size = Vector2(170, 46)
+	auth_login_btn.add_theme_font_size_override("font_size", 20)
+	auth_login_btn.pressed.connect(_on_auth_login)
+	row.add_child(auth_login_btn)
+	auth_register_btn = MatchHud.make_button("REGISTER", Color("2f7d9d"), 170.0)
+	auth_register_btn.custom_minimum_size = Vector2(170, 46)
+	auth_register_btn.add_theme_font_size_override("font_size", 20)
+	auth_register_btn.pressed.connect(_on_auth_register)
+	row.add_child(auth_register_btn)
+	auth_logout_btn = MatchHud.make_button("LOGOUT", Color("8a3b3b"), 390.0)
+	auth_logout_btn.custom_minimum_size = Vector2(390, 40)
+	auth_logout_btn.add_theme_font_size_override("font_size", 18)
+	auth_logout_btn.pressed.connect(_on_logout)
+	box.add_child(auth_logout_btn)
+	auth_status = MatchHud.make_label("", 15, Color(1, 1, 1, 0.8))
+	auth_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	auth_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	auth_status.custom_minimum_size = Vector2(390, 0)
+	box.add_child(auth_status)
+	var close := MatchHud.make_button("CLOSE", Color("4a4f63"), 390.0)
+	close.custom_minimum_size = Vector2(390, 40)
+	close.add_theme_font_size_override("font_size", 18)
+	close.pressed.connect(func() -> void: auth_overlay.visible = false)
+	box.add_child(close)
+
+
+func _build_leaderboard_ui() -> void:
+	lb_overlay = ColorRect.new()
+	(lb_overlay as ColorRect).color = Color(0.02, 0.03, 0.06, 0.82)
+	lb_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	lb_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	lb_overlay.visible = false
+	add_child(lb_overlay)
+	var center := CenterContainer.new()
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	lb_overlay.add_child(center)
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(560, 0)
+	var margin := MarginContainer.new()
+	for side in ["left", "right", "top", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 14)
+	panel.add_child(margin)
+	center.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 4)
+	margin.add_child(box)
+	var title := MatchHud.make_label("LEADERBOARD · TOP 20", 24, Color("ffd36b"))
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	box.add_child(title)
+	lb_status = MatchHud.make_label("Loading...", 13, Color(1, 1, 1, 0.6))
+	lb_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	box.add_child(lb_status)
+	lb_list = VBoxContainer.new()
+	lb_list.add_theme_constant_override("separation", 1)
+	box.add_child(lb_list)
+	var close := MatchHud.make_button("CLOSE", Color("4a4f63"), 500.0)
+	close.custom_minimum_size = Vector2(500, 34)
+	close.add_theme_font_size_override("font_size", 16)
+	close.pressed.connect(func() -> void: lb_overlay.visible = false)
+	box.add_child(close)
 
 
 func _process(_delta: float) -> void:
@@ -415,7 +567,7 @@ func _on_queue_pressed() -> void:
 		return
 	queue_btn.disabled = true
 	status.text = "Joining the queue..."
-	directory.queue(_player_name(), _on_queued)
+	directory.queue(_player_name(), _client_id(), _on_queued)
 
 
 func _on_queued(ok: bool, data: Dictionary, _code: int) -> void:
@@ -747,6 +899,168 @@ func _abort_join(reason: String) -> void:
 		client.clear_join_ticket()
 		client.disconnect_from()
 	status.text = reason
+
+
+# ---------------------------------------------------------------- account / leaderboard
+
+func _open_auth() -> void:
+	Sfx.play("click", -4.0)
+	auth_overlay.visible = true
+	lb_overlay.visible = false
+	auth_status.text = ""
+	var game := get_node_or_null("/root/Game")
+	var logged := game != null and str(game.get("session")) != ""
+	auth_logout_btn.visible = logged
+	auth_login_btn.visible = not logged
+	auth_register_btn.visible = not logged
+	auth_user.editable = not logged
+	auth_pass.editable = not logged
+	if logged:
+		auth_status.text = "Signed in as %s · tap LOGOUT to switch." % str(game.get("account_name"))
+	auth_user.grab_focus()
+
+
+func _on_auth_me_boot(ok: bool, data: Dictionary, code: int) -> void:
+	if ok:
+		_apply_account(data.get("account", {}))
+		return
+	if code == 401:
+		_session_clear("Session expired — playing as Guest")
+	elif str(data.get("error", "")) != "":
+		status.text = "Directory offline — account check skipped"
+
+
+func _on_auth_login() -> void:
+	_auth_submit(false)
+
+
+func _on_auth_register() -> void:
+	_auth_submit(true)
+
+
+func _auth_submit(register: bool) -> void:
+	var user := auth_user.text.strip_edges().to_lower()
+	var password := auth_pass.text
+	if user.length() < 3 or user.length() > 16:
+		auth_status.text = "Username must be 3-16 chars (a-z 0-9 _)"
+		return
+	if password.length() < 6:
+		auth_status.text = "Password must be at least 6 characters"
+		return
+	auth_login_btn.disabled = true
+	auth_register_btn.disabled = true
+	auth_status.text = "Deriving key..." if not register else "Creating account..."
+	var done := func(ok: bool, data: Dictionary, code: int) -> void:
+		auth_login_btn.disabled = false
+		auth_register_btn.disabled = false
+		if ok:
+			var acc: Dictionary = data.get("account", {})
+			var game := get_node_or_null("/root/Game")
+			if game != null:
+				game.set_account_session(directory.auth_token, str(acc.get("name", user)))
+			_apply_account(acc)
+			auth_pass.text = ""
+			auth_overlay.visible = false
+			status.text = "Logged in as %s · %d MMR" % [str(acc.get("name", user)),
+					int(acc.get("mmr", 1000))]
+			return
+		auth_status.text = _auth_error_text(code, data)
+	if register:
+		directory.auth_register(user, password, done)
+	else:
+		directory.auth_login(user, password, done)
+
+
+func _auth_error_text(code: int, data: Dictionary) -> String:
+	var why := str(data.get("error", ""))
+	if code == 409 or why == "user_taken":
+		return "That username is already taken."
+	if code == 401:
+		return "Wrong username or password."
+	if code == 429 and why == "locked":
+		return "Too many failures — locked for 60 seconds."
+	if code == 429:
+		return "Too many attempts — wait a moment."
+	if code == 400 or why == "weak":
+		return "Username or password was rejected."
+	return "Login failed: " + (why if why != "" else "directory unreachable")
+
+
+func _on_logout() -> void:
+	var game := get_node_or_null("/root/Game")
+	if game != null:
+		game.clear_account_session()
+	directory.set_session("")
+	_refresh_account_label({})
+	auth_overlay.visible = false
+	status.text = "Logged out — playing as Guest"
+
+
+func _session_clear(message: String) -> void:
+	var game := get_node_or_null("/root/Game")
+	if game != null:
+		game.clear_account_session()
+	directory.set_session("")
+	_refresh_account_label({})
+	status.text = message
+
+
+func _apply_account(acc: Dictionary) -> void:
+	_refresh_account_label(acc)
+
+
+func _refresh_account_label(acc: Dictionary) -> void:
+	if account_btn == null:
+		return
+	if acc.is_empty() or int(acc.get("mmr", 0)) <= 0:
+		account_btn.text = "Guest"
+		account_hint.text = "Guest: MMR not saved"
+		account_btn.remove_theme_color_override("font_color")
+		account_btn.add_theme_color_override("font_color", Color(1, 1, 1, 0.85))
+		return
+	account_btn.text = "%s · %d MMR" % [str(acc.get("name", "?")), int(acc.get("mmr", 1000))]
+	account_hint.text = "%dW · %dL" % [int(acc.get("wins", 0)), int(acc.get("losses", 0))]
+	account_btn.remove_theme_color_override("font_color")
+	account_btn.add_theme_color_override("font_color", Color("7cc0ff"))
+
+
+func _open_leaderboard() -> void:
+	Sfx.play("click", -4.0)
+	lb_overlay.visible = true
+	auth_overlay.visible = false
+	lb_status.text = "Loading..."
+	for child in lb_list.get_children():
+		child.queue_free()
+	directory.leaderboard(20, _on_leaderboard)
+
+
+func _on_leaderboard(ok: bool, data: Dictionary, _code: int) -> void:
+	if not ok:
+		lb_status.text = "Leaderboard unavailable: " + str(data.get("error", "offline"))
+		return
+	var players: Array = data.get("players", [])
+	lb_status.text = "%d ranked players" % players.size() if not players.is_empty() else "No ranked players yet"
+	for p in players:
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 12)
+		var rank := MatchHud.make_label("%2d" % int(p.get("rank", 0)), 15, Color("ffd36b"))
+		rank.custom_minimum_size = Vector2(40, 20)
+		rank.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		row.add_child(rank)
+		var nm := MatchHud.make_label(str(p.get("name", "?")), 15, Color(1, 1, 1, 0.9))
+		nm.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		nm.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(nm)
+		var mmr := MatchHud.make_label("%d MMR" % int(p.get("mmr", 0)), 15, Color("7cc0ff"))
+		mmr.custom_minimum_size = Vector2(96, 20)
+		mmr.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		row.add_child(mmr)
+		var wl := MatchHud.make_label("%dW %dL" % [int(p.get("wins", 0)),
+				int(p.get("losses", 0))], 13, Color(1, 1, 1, 0.55))
+		wl.custom_minimum_size = Vector2(86, 20)
+		wl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		row.add_child(wl)
+		lb_list.add_child(row)
 
 
 # ---------------------------------------------------------------- direct IP

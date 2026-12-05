@@ -19,9 +19,13 @@ Environment=XDG_CONFIG_HOME=/opt/spirebreak/.config
 Environment=SPIREBREAK_DIR_PORT=8088
 Environment=SPIREBREAK_DIR_PUBLIC_HOST=39.102.82.181
 Environment=SPIREBREAK_DIR_CAP=4
+# Accounts, MMR and match history live here. StateDirectory is created on first start and
+# preserved across restarts/upgrades (never wiped by tools/deploy.sh).
+StateDirectory=spirebreak
+StateDirectoryMode=0700
 # SPIREBREAK_DIR_SECRET is written by tools/deploy.sh into this file on first install.
 EnvironmentFile=-/etc/spirebreak/directory.env
-ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/directory.gd -- port=${SPIREBREAK_DIR_PORT} public_host=${SPIREBREAK_DIR_PUBLIC_HOST} cap=${SPIREBREAK_DIR_CAP} ports=27016-27020 idle=300 queue_timeout=20 secret=${SPIREBREAK_DIR_SECRET}
+ExecStart=/opt/godot/godot --headless --path /opt/spirebreak -s tools/directory.gd -- port=${SPIREBREAK_DIR_PORT} public_host=${SPIREBREAK_DIR_PUBLIC_HOST} cap=${SPIREBREAK_DIR_CAP} ports=27016-27020 idle=300 queue_timeout=20 secret=${SPIREBREAK_DIR_SECRET} data=/var/lib/spirebreak/directory.json
 # Control-group kill also stops the room processes this directory spawned.
 KillMode=control-group
 KillSignal=SIGTERM
@@ -32,7 +36,7 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=spirebreak-directory
 NoNewPrivileges=yes
-UMask=0022
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

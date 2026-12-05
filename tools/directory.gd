@@ -4,9 +4,8 @@ extends SceneTree
 ##   godot --headless --path . -s tools/directory.gd -- port=8088 public_host=39.102.82.181
 ##
 ## It speaks a tiny HTTP/1.1 subset over a TCPServer (GET/POST/DELETE, Connection: close),
-## spawns one tools/serve.gd process per room and owns the UDP port pool. No persistence:
-## a restart forgets every room, ticket and pid. Rooms are the only writers of live state;
-## they POST /internal/room every 2 s and the directory answers with a reap hint.
+## spawns one tools/serve.gd process per room and owns the UDP port pool. Rooms, tickets and
+## parties are memory-only; accounts, MMR and match history persist to --data (atomic write).
 ##
 ## Options:
 ##   port=8088               HTTP listen port
@@ -15,8 +14,15 @@ extends SceneTree
 ##   cap=4                   maximum concurrent rooms
 ##   idle=300                seconds with 0 players in LOBBY/POST_MATCH before a room is killed
 ##   queue_timeout=20        seconds before the oldest waiting group starts with fewer than 10
+##   autostart_wait=10       seconds a quick-match room waits for more humans before starting
 ##   party_ttl=900           seconds a party may stay idle before it is dissolved
-##   secret=...              shared secret for /internal/* and JOIN tickets (random if empty)
+##   secret=...              shared secret for /internal/*, JOIN tickets and sessions
+##   data=user://directory.json  accounts / MMR / history / sessions (atomic JSON)
+##   auth_ip_per_min=10      auth requests per remote IP per minute
+##   auth_user_per_s=1       auth requests per username per second
+##   auth_max_fail=5         bad password attempts before a 60 s lock
+##   auth_lock_s=60          seconds a username stays locked after auth_max_fail failures
+##   nonce_ttl_s=60          lifetime of a one-shot /auth/challenge nonce
 ##   proj=<path>             project path passed to spawned rooms (default: res:// root)
 ##   tiebreak=0              passed to rooms (test/tuning; 0 = keep match_config)
 ##   sudden_death=0          passed to rooms (test/tuning; 0 = keep match_config)
@@ -37,7 +43,16 @@ const TEAM_SIZE := 5
 const MAX_PARTY_MEMBERS := 5
 const CODE_ALPHABET := "abcdefghjkmnpqrstuvwxyz23456789"
 
+const DATA_VERSION := 1
+const MMR_INITIAL := 1000
+const MMR_K := 32
+const HISTORY_LIMIT := 20
+const SESSION_TTL_S := 14 * 24 * 3600
+const SAVE_IDLE_MS := 2000
+const SAVE_PERIOD_MS := 30000
+
 const JoinTicket := preload("res://scripts/net/join_ticket.gd")
+const NetCrypto := preload("res://scripts/net/crypto.gd")
 
 var opts := {
 	"port": "8088",
@@ -46,8 +61,15 @@ var opts := {
 	"cap": "4",
 	"idle": "300",
 	"queue_timeout": "20",
+	"autostart_wait": "10",
 	"party_ttl": "900",
 	"secret": "",
+	"data": "user://directory.json",
+	"auth_ip_per_min": "10",
+	"auth_user_per_s": "1",
+	"auth_max_fail": "5",
+	"auth_lock_s": "60",
+	"nonce_ttl_s": "60",
 	"proj": "",
 	"tiebreak": "0",
 	"sudden_death": "0",
@@ -65,6 +87,21 @@ var _free_ports: Array[int] = []
 var _queue: Array[Dictionary] = []
 var _tickets := {}
 var _parties := {}
+## Accounts keyed by id; history is newest-first and capped at HISTORY_LIMIT.
+var _accounts := {}
+var _account_by_name := {}
+## Opaque session token -> {"account_id": String, "exp": int}.
+var _sessions := {}
+## One-shot challenge nonce -> unix ms expiry.
+var _nonces := {}
+## Remote IP -> Array[int] of recent auth request timestamps.
+var _auth_ip := {}
+## Lowercase name -> unix ms of the last auth request.
+var _auth_user := {}
+## Lowercase name -> {"count": int, "locked_until": int (unix ms)}.
+var _auth_fail := {}
+## room_id -> {"sig": String, "response": Dictionary} for idempotent result reports.
+var _results := {}
 
 var _port := 8088
 var _public_host := "127.0.0.1"
@@ -72,12 +109,22 @@ var _cap := 4
 var _idle_s := 300
 var _queue_timeout_s := 20
 var _queue_timeout_ms := 20000
+var _autostart_wait_s := 10.0
 var _party_ttl_s := 900
 var _secret := ""
 var _tiebreak := "0"
 var _sudden_death := "0"
 var _proj := ""
 var _report_s := 2.0
+var _data_path := ""
+var _auth_ip_per_min := 10
+var _auth_user_per_s := 1.0
+var _auth_max_fail := 5
+var _auth_lock_s := 60
+var _nonce_ttl_ms := 60000
+var _dirty := false
+var _dirty_ms := 0
+var _last_save_ms := 0
 
 var _started_ms := 0
 var _last_report_ms := 0
@@ -99,6 +146,7 @@ func _initialize() -> void:
 	_idle_s = maxi(1, int(opts["idle"]))
 	_queue_timeout_s = maxi(1, int(opts["queue_timeout"]))
 	_queue_timeout_ms = _queue_timeout_s * 1000
+	_autostart_wait_s = maxf(0.0, float(opts["autostart_wait"]))
 	_party_ttl_s = maxi(1, int(opts["party_ttl"]))
 	_tiebreak = str(opts["tiebreak"])
 	_sudden_death = str(opts["sudden_death"])
@@ -106,6 +154,14 @@ func _initialize() -> void:
 	_secret = str(opts["secret"])
 	if _secret == "":
 		_secret = _rand_hex(8)
+	_data_path = str(opts["data"])
+	if _data_path == "":
+		_data_path = "user://directory.json"
+	_auth_ip_per_min = maxi(1, int(opts["auth_ip_per_min"]))
+	_auth_user_per_s = maxf(0.0, float(opts["auth_user_per_s"]))
+	_auth_max_fail = maxi(1, int(opts["auth_max_fail"]))
+	_auth_lock_s = maxi(1, int(opts["auth_lock_s"]))
+	_nonce_ttl_ms = maxi(1, int(float(opts["nonce_ttl_s"]) * 1000.0))
 	_public_host = str(opts["public_host"])
 	if _public_host == "":
 		_public_host = _detect_public_host()
@@ -113,11 +169,13 @@ func _initialize() -> void:
 	if _proj == "":
 		_proj = ProjectSettings.globalize_path("res://").trim_suffix("/")
 	_parse_ports(str(opts["ports"]))
+	_load_data()
 
 	Engine.max_fps = 60
 	_started_ms = Time.get_ticks_msec()
 	_last_report_ms = _started_ms
 	_last_queue_tick_ms = _started_ms
+	_last_save_ms = _started_ms
 
 	var err := _tcp.listen(_port, "*")
 	if err != OK:
@@ -125,10 +183,10 @@ func _initialize() -> void:
 		_dead = true
 		quit(1)
 		return
-	print("DIRECTORY listening port=%d public_host=%s cap=%d ports=%d..%d idle=%ds queue_timeout=%ds party_ttl=%ds secret=%s" %
+	print("DIRECTORY listening port=%d public_host=%s cap=%d ports=%d..%d idle=%ds queue_timeout=%ds party_ttl=%ds accounts=%d data=%s secret=%s" %
 			[_port, _public_host, _cap, _free_ports[0] if not _free_ports.is_empty() else 0,
 			_free_ports[-1] if not _free_ports.is_empty() else 0, _idle_s, _queue_timeout_s,
-			_party_ttl_s, _secret])
+			_party_ttl_s, _accounts.size(), _data_path, _secret])
 
 
 func _process(_delta: float) -> bool:
@@ -139,12 +197,15 @@ func _process(_delta: float) -> bool:
 	_poll_connections(now)
 	_expire_tickets(now)
 	_expire_parties(now)
+	_expire_nonces(now)
 	_process_queue(now)
 	_reap_tick(now)
+	_save_tick(now)
 	_report(now)
 	var duration := float(opts["duration"])
 	if duration > 0.0 and now - _started_ms >= int(duration * 1000.0):
 		print("DIR shutdown duration reached")
+		_save_data()
 		_shutdown()
 		quit(0)
 		return true
@@ -152,6 +213,7 @@ func _process(_delta: float) -> bool:
 
 
 func _shutdown() -> void:
+	_save_data()
 	for id in _rooms.keys():
 		var r: Dictionary = _rooms[id]
 		var pid := int(r["pid"])
@@ -180,10 +242,12 @@ func _accept_connections() -> void:
 		peer.set_no_delay(true)
 		_conns.append({
 			"peer": peer,
+			"ip": peer.get_connected_host(),
 			"buf": PackedByteArray(),
 			"opened_ms": Time.get_ticks_msec(),
 			"parsed": false,
 			"head": "",
+			"headers": {},
 			"body_start": 0,
 			"content_length": 0,
 			"method": "",
@@ -265,6 +329,7 @@ func _parse_head(c: Dictionary, buf: PackedByteArray, end: int) -> void:
 	c["path"] = parts[1]
 	c["body_start"] = end + 4
 	var clen := 0
+	var headers := {}
 	for i in range(1, lines.size()):
 		var line := lines[i]
 		var colon := line.find(":")
@@ -272,6 +337,7 @@ func _parse_head(c: Dictionary, buf: PackedByteArray, end: int) -> void:
 			continue
 		var key := line.substr(0, colon).strip_edges().to_lower()
 		var val := line.substr(colon + 1).strip_edges()
+		headers[key] = val
 		if key == "content-length":
 			if not val.is_valid_int():
 				c["bad_request"] = true
@@ -283,6 +349,7 @@ func _parse_head(c: Dictionary, buf: PackedByteArray, end: int) -> void:
 	if clen < 0 or clen > MAX_BODY:
 		c["bad_request"] = true
 		return
+	c["headers"] = headers
 	c["content_length"] = clen
 	c["parsed"] = true
 
@@ -297,16 +364,17 @@ func _respond(c: Dictionary, status: int, data: Dictionary) -> void:
 	var body := JSON.stringify(data).to_utf8_buffer()
 	var reason: String = {
 		200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request",
-		403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+		401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+		405: "Method Not Allowed",
 		408: "Request Timeout", 409: "Conflict", 413: "Payload Too Large",
-		500: "Internal Server Error", 503: "Service Unavailable",
+		429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable",
 	}.get(status, "OK")
 	var head := "HTTP/1.1 %d %s\r\n" % [status, reason]
 	head += "Content-Type: application/json\r\n"
 	head += "Content-Length: %d\r\n" % body.size()
 	head += "Access-Control-Allow-Origin: *\r\n"
 	head += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-	head += "Access-Control-Allow-Headers: Content-Type\r\n"
+	head += "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
 	head += "Connection: close\r\n\r\n"
 	var bytes := head.to_utf8_buffer()
 	bytes.append_array(body)
@@ -344,6 +412,27 @@ func _handle_request(c: Dictionary, body: PackedByteArray) -> void:
 	if method == "GET" and path == "/health":
 		_health(c)
 		return
+	if method == "GET" and path == "/auth/salt":
+		_auth_salt(c, query)
+		return
+	if method == "GET" and path == "/auth/challenge":
+		_auth_challenge(c)
+		return
+	if method == "POST" and path == "/auth/register":
+		_auth_register(c, data)
+		return
+	if method == "POST" and path == "/auth/login":
+		_auth_login(c, data)
+		return
+	if method == "GET" and path == "/auth/me":
+		_auth_me(c)
+		return
+	if method == "GET" and path == "/leaderboard":
+		_leaderboard(c, query)
+		return
+	if method == "GET" and path == "/history":
+		_history(c)
+		return
 	if method == "GET" and path == "/rooms":
 		_list_rooms(c)
 		return
@@ -375,6 +464,9 @@ func _handle_request(c: Dictionary, body: PackedByteArray) -> void:
 		return
 	if method == "POST" and path == "/internal/room":
 		_room_heartbeat(c, data)
+		return
+	if method == "POST" and path == "/internal/result":
+		_internal_result(c, data)
 		return
 	_respond(c, 404, {"error": "not found"})
 
@@ -491,7 +583,7 @@ func _spawn_room(room_name: String, expected_players: int, auto_start: bool) -> 
 		"directory_url=http://127.0.0.1:%d" % _port,
 		"secret=%s" % _secret,
 		"expected_players=%d" % expected_players,
-		"autostart_wait=10",
+		"autostart_wait=%.0f" % _autostart_wait_s,
 		"speed=1",
 		"tiebreak=%s" % _tiebreak,
 		"sudden_death=%s" % _sudden_death,
@@ -638,6 +730,8 @@ func _remove_queue_group(group: Dictionary) -> void:
 
 ## Solo quick match. It is one group of size 1, so the solo and party paths run the same
 ## matching code; the response keeps the old fields and adds team / join_ticket.
+## A logged-in caller (Authorization: Bearer) queues as a:<account_id> with the account MMR;
+## guests keep g:<client_id> and MMR 1000 and never touch persisted state.
 func _enqueue(c: Dictionary, data: Dictionary) -> void:
 	var ticket := _rand_hex(16)
 	var now := Time.get_ticks_msec()
@@ -645,6 +739,9 @@ func _enqueue(c: Dictionary, data: Dictionary) -> void:
 	var client_id := _norm_client_id(data)
 	if client_id == "":
 		client_id = "solo-" + ticket
+	var ident := _caller_identity(c, client_id)
+	if ident.is_empty():
+		return
 	_tickets[ticket] = {
 		"ticket": ticket,
 		"name": name,
@@ -660,10 +757,11 @@ func _enqueue(c: Dictionary, data: Dictionary) -> void:
 		"ticket": ticket,
 		"kind": "solo",
 		"party_code": "",
-		"members": [{"id": client_id, "name": name}],
+		"members": [{"id": client_id, "name": name, "key": str(ident["key"]),
+				"mmr": int(ident["mmr"])}],
 		"size": 1,
 		"created_ms": now,
-		"mmr": 1000,
+		"mmr": int(ident["mmr"]),
 		"team": -1,
 	})
 	_respond(c, 200, {
@@ -671,8 +769,8 @@ func _enqueue(c: Dictionary, data: Dictionary) -> void:
 		"position": _queue.size(),
 		"eta_s": _queue_timeout_s,
 	})
-	print("DIR queue add ticket=%s name=%s size=%d groups=%d" %
-			[ticket, name, _queue_people(), _queue.size()])
+	print("DIR queue add ticket=%s name=%s key=%s mmr=%d waiting=%d groups=%d" %
+			[ticket, name, str(ident["key"]), int(ident["mmr"]), _queue_people(), _queue.size()])
 
 
 func _queue_state(c: Dictionary, ticket: String) -> void:
@@ -743,15 +841,23 @@ func _process_queue(now: int) -> void:
 	_last_queue_tick_ms = now
 	if _queue.is_empty():
 		return
-	# Oldest first; whole groups only. A group that does not fit in the remaining ten slots
-	# is skipped (not split), and later smaller groups may still fill the room.
+	# Oldest group is the MMR anchor. Only groups whose average is within the tolerance are
+	# considered; the window grows with the anchor's wait time so nobody is skipped forever.
+	# Whole groups only: a group that does not fit in the remaining ten slots is skipped
+	# (not split), and later smaller groups may still fill the room.
+	var anchor: Dictionary = _queue[0]
+	var oldest := int(anchor["created_ms"])
+	var wait_s := maxf(0.0, (now - oldest) / 1000.0)
+	var tol := mini(1000, 100 + 100 * int(wait_s / 10.0))
+	var anchor_mmr := int(anchor["mmr"])
 	var selected: Array = []
 	var total := 0
 	for g in _queue:
+		if absi(int(g["mmr"]) - anchor_mmr) > tol:
+			continue
 		if total + int(g["size"]) <= MATCH_SIZE:
 			selected.append(g)
 			total += int(g["size"])
-	var oldest := int(_queue[0]["created_ms"])
 	var expired_by_time := now - oldest >= _queue_timeout_ms
 	if total < MATCH_SIZE and not expired_by_time:
 		return
@@ -770,9 +876,9 @@ func _process_queue(now: int) -> void:
 		return
 	for g in fit:
 		_match_group(g, room, now)
-	print("DIR queue match room=%s code=%s players=%d teams=%d/%d groups=%d left=%d" %
+	print("DIR queue match room=%s code=%s players=%d teams=%d/%d groups=%d tol=%d anchor_mmr=%d left=%d" %
 			[room["room_id"], room["code"], expected, int(split["counts"][0]),
-			int(split["counts"][1]), fit.size(), _queue.size()])
+			int(split["counts"][1]), fit.size(), tol, anchor_mmr, _queue.size()])
 
 
 ## Greedy by descending group size into the currently smaller team, never above five. A group
@@ -818,8 +924,9 @@ func _match_group(g: Dictionary, room: Dictionary, now: int) -> void:
 		p["join_tickets"] = {}
 		for m in p["members"]:
 			var cid := str(m["id"])
+			var key := str(m.get("key", "g:" + cid))
 			p["teams"][cid] = team
-			p["join_tickets"][cid] = JoinTicket.encode(_secret, str(room["room_id"]), cid, team, exp)
+			p["join_tickets"][cid] = JoinTicket.encode(_secret, str(room["room_id"]), key, team, exp)
 		_remove_queue_group(g)
 		return
 	var ticket := str(g["ticket"])
@@ -830,7 +937,7 @@ func _match_group(g: Dictionary, room: Dictionary, now: int) -> void:
 		t["room"] = ref
 		t["team"] = team
 		t["join_ticket"] = JoinTicket.encode(_secret, str(room["room_id"]),
-				str(g["members"][0]["id"]), team, exp)
+				str(g["members"][0].get("key", g["members"][0]["id"])), team, exp)
 	_remove_queue_group(g)
 
 
@@ -869,6 +976,9 @@ func _party_create(c: Dictionary, data: Dictionary) -> void:
 	if cid == "":
 		_respond(c, 400, {"error": "client_id required"})
 		return
+	var ident := _caller_identity(c, cid)
+	if ident.is_empty():
+		return
 	var name := str(data.get("name", "player")).strip_edges()
 	if name == "":
 		name = "player"
@@ -880,7 +990,8 @@ func _party_create(c: Dictionary, data: Dictionary) -> void:
 		"code": code,
 		"name": name,
 		"leader_id": cid,
-		"members": [{"id": cid, "name": name}],
+		"members": [{"id": cid, "name": name, "key": str(ident["key"]),
+				"mmr": int(ident["mmr"])}],
 		"created_ms": now,
 		"last_active_ms": now,
 		"queued": false,
@@ -906,6 +1017,9 @@ func _party_join(c: Dictionary, data: Dictionary) -> void:
 	if cid == "":
 		_respond(c, 400, {"error": "client_id required"})
 		return
+	var ident := _caller_identity(c, cid)
+	if ident.is_empty():
+		return
 	var code := str(data.get("code", "")).strip_edges().to_lower()
 	if not _parties.has(code):
 		_respond(c, 404, {"error": "unknown party"})
@@ -926,7 +1040,8 @@ func _party_join(c: Dictionary, data: Dictionary) -> void:
 		name = "player"
 	if name.length() > 24:
 		name = name.substr(0, 24)
-	p["members"].append({"id": cid, "name": name})
+	p["members"].append({"id": cid, "name": name, "key": str(ident["key"]),
+			"mmr": int(ident["mmr"])})
 	p["last_active_ms"] = Time.get_ticks_msec()
 	_respond(c, 200, {
 		"code": code,
@@ -1011,8 +1126,12 @@ func _party_queue(c: Dictionary, code: String, data: Dictionary) -> void:
 	var now := Time.get_ticks_msec()
 	var ticket := _rand_hex(16)
 	var members: Array = []
+	var total_mmr := 0
 	for m in p["members"]:
-		members.append({"id": str(m["id"]), "name": str(m["name"])})
+		var key := str(m.get("key", "g:" + str(m["id"])))
+		var mmr := int(m.get("mmr", MMR_INITIAL))
+		members.append({"id": str(m["id"]), "name": str(m["name"]), "key": key, "mmr": mmr})
+		total_mmr += mmr
 	_queue.append({
 		"ticket": ticket,
 		"kind": "party",
@@ -1020,7 +1139,7 @@ func _party_queue(c: Dictionary, code: String, data: Dictionary) -> void:
 		"members": members,
 		"size": members.size(),
 		"created_ms": now,
-		"mmr": 1000,
+		"mmr": int(round(float(total_mmr) / maxf(1.0, members.size()))),
 		"team": -1,
 	})
 	p["queued"] = true
@@ -1081,9 +1200,15 @@ func _party_leave(c: Dictionary, code: String, cid: String) -> void:
 	if not g.is_empty():
 		var members: Array = []
 		for m in p["members"]:
-			members.append({"id": str(m["id"]), "name": str(m["name"])})
+			members.append({"id": str(m["id"]), "name": str(m["name"]),
+					"key": str(m.get("key", "g:" + str(m["id"]))),
+					"mmr": int(m.get("mmr", MMR_INITIAL))})
 		g["members"] = members
 		g["size"] = members.size()
+		var total_mmr := 0
+		for m in members:
+			total_mmr += int(m["mmr"])
+		g["mmr"] = int(round(float(total_mmr) / maxf(1.0, members.size())))
 		if members.is_empty():
 			_remove_queue_group(g)
 	_respond(c, 200, {"ok": true, "leader_id": str(p["leader_id"])})
@@ -1097,6 +1222,466 @@ func _expire_parties(now: int) -> void:
 		_remove_queue_group(_party_group(str(code)))
 		_parties.erase(code)
 		print("DIR party expire code=%s idle=%ds" % [code, _party_ttl_s])
+
+
+# ---------------------------------------------------------------- accounts / auth
+
+## Resolves the Authorization header. Missing header = guest (`g:<client_id>`, MMR 1000);
+## a present but invalid/expired token answers 401 and returns {}. Registered calls become
+## `a:<account_id>` with the account's stored MMR.
+func _caller_identity(c: Dictionary, fallback_id: String) -> Dictionary:
+	var token := _bearer(c)
+	if token == "":
+		var gid := fallback_id if fallback_id != "" else "guest"
+		return {"key": "g:" + gid, "mmr": MMR_INITIAL, "account": {}}
+	var acc := _session_account(token)
+	if acc.is_empty():
+		_respond(c, 401, {"error": "unauthorized"})
+		return {}
+	return {"key": "a:" + str(acc["id"]), "mmr": int(acc["mmr"]), "account": acc}
+
+
+func _bearer(c: Dictionary) -> String:
+	var headers: Dictionary = c.get("headers", {})
+	var h := str(headers.get("authorization", "")).strip_edges()
+	if h.length() < 7 or h.substr(0, 7).to_lower() != "bearer ":
+		return ""
+	return h.substr(7).strip_edges()
+
+
+func _session_account(token: String) -> Dictionary:
+	if token == "" or not _sessions.has(token):
+		return {}
+	var s: Dictionary = _sessions[token]
+	if int(s.get("exp", 0)) <= int(Time.get_unix_time_from_system()):
+		_sessions.erase(token)
+		_mark_dirty()
+		return {}
+	return _accounts.get(str(s.get("account_id", "")), {})
+
+
+func _require_account(c: Dictionary) -> Dictionary:
+	var acc := _session_account(_bearer(c))
+	if acc.is_empty():
+		_respond(c, 401, {"error": "unauthorized"})
+	return acc
+
+
+func _valid_name(name: String) -> bool:
+	if name.length() < 3 or name.length() > 16:
+		return false
+	for i in name.length():
+		var ch := name.unicode_at(i)
+		var ok := (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 122) or ch == 95
+		if not ok:
+			return false
+	return true
+
+
+func _valid_hex(value: String, length: int) -> bool:
+	if value.length() != length:
+		return false
+	for i in value.length():
+		var ch := value.unicode_at(i)
+		var digit := (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102)
+		if not digit:
+			return false
+	return true
+
+
+func _account_view(acc: Dictionary) -> Dictionary:
+	return {"id": str(acc["id"]), "name": str(acc["name"]), "mmr": int(acc["mmr"]),
+			"wins": int(acc["wins"]), "losses": int(acc["losses"])}
+
+
+## Rate limits every /auth/* request. Returns false (and answers 429) when over budget.
+func _auth_limit(c: Dictionary, name: String) -> bool:
+	if not name.is_empty() and _auth_user.has(name):
+		var last := int(_auth_user[name])
+		if Time.get_ticks_msec() - last < int(_auth_user_per_s * 1000.0):
+			_respond(c, 429, {"error": "rate_limited"})
+			return false
+	var ip := str(c.get("ip", "?"))
+	var now := Time.get_ticks_msec()
+	var recent: Array = _auth_ip.get(ip, [])
+	var keep: Array = []
+	for t in recent:
+		if now - int(t) < 60000:
+			keep.append(int(t))
+	if keep.size() >= _auth_ip_per_min:
+		_auth_ip[ip] = keep
+		_respond(c, 429, {"error": "rate_limited"})
+		return false
+	keep.append(now)
+	_auth_ip[ip] = keep
+	if not name.is_empty():
+		_auth_user[name] = now
+	return true
+
+
+func _new_nonce() -> String:
+	var nonce := _rand_hex(16)
+	_nonces[nonce] = Time.get_ticks_msec() + _nonce_ttl_ms
+	return nonce
+
+
+func _consume_nonce(nonce: String) -> bool:
+	if not _nonces.has(nonce):
+		return false
+	var exp := int(_nonces[nonce])
+	_nonces.erase(nonce)
+	return Time.get_ticks_msec() <= exp
+
+
+func _expire_nonces(now: int) -> void:
+	for nonce in _nonces.keys():
+		if int(_nonces[nonce]) < now:
+			_nonces.erase(nonce)
+
+
+func _new_account_id() -> String:
+	for i in 64:
+		var id := _rand_hex(8)
+		if not _accounts.has(id):
+			return id
+	return _rand_hex(16)
+
+
+func _issue_session(account_id: String) -> Dictionary:
+	var exp := int(Time.get_unix_time_from_system()) + SESSION_TTL_S
+	var token := NetCrypto.hmac_hex(_secret.to_utf8_buffer(),
+			("sess|%s|%d" % [account_id, exp]).to_utf8_buffer())
+	_sessions[token] = {"account_id": account_id, "exp": exp}
+	_mark_dirty()
+	return {"session": token, "expires_at": exp}
+
+
+func _note_auth_fail(name: String) -> void:
+	var rec: Dictionary = _auth_fail.get(name, {"count": 0, "locked_until": 0})
+	var now := Time.get_ticks_msec()
+	rec["count"] = int(rec["count"]) + 1
+	if int(rec["count"]) >= _auth_max_fail:
+		rec["count"] = 0
+		rec["locked_until"] = now + _auth_lock_s * 1000
+	_auth_fail[name] = rec
+
+
+func _is_locked(name: String) -> bool:
+	if not _auth_fail.has(name):
+		return false
+	var until := int(_auth_fail[name].get("locked_until", 0))
+	return until > Time.get_ticks_msec()
+
+
+func _auth_salt(c: Dictionary, query: String) -> void:
+	var name := _query_value(query, "user").strip_edges().to_lower()
+	if not _auth_limit(c, ""):
+		return
+	_respond(c, 200, {"salt": NetCrypto.salt_for(name)})
+
+
+func _auth_challenge(c: Dictionary) -> void:
+	if not _auth_limit(c, ""):
+		return
+	var nonce := _new_nonce()
+	_respond(c, 200, {"nonce": nonce,
+			"expires_at": int(Time.get_unix_time_from_system()) + int(_nonce_ttl_ms / 1000.0)})
+
+
+func _auth_register(c: Dictionary, data: Dictionary) -> void:
+	var name := str(data.get("user", "")).strip_edges().to_lower()
+	if not _auth_limit(c, name):
+		return
+	var k_hex := str(data.get("k_hex", "")).strip_edges().to_lower()
+	var nonce := str(data.get("nonce", "")).strip_edges().to_lower()
+	var proof := str(data.get("proof", "")).strip_edges().to_lower()
+	if not _valid_name(name) or not _valid_hex(k_hex, 64) or not _valid_hex(proof, 64):
+		_respond(c, 400, {"error": "weak"})
+		return
+	if not _consume_nonce(nonce):
+		_respond(c, 401, {"error": "bad_nonce"})
+		return
+	if _account_by_name.has(name):
+		_respond(c, 409, {"error": "user_taken"})
+		return
+	if not NetCrypto.hex_equal(NetCrypto.proof_hex(k_hex, nonce), proof):
+		_respond(c, 401, {"error": "bad_credentials"})
+		return
+	var id := _new_account_id()
+	var acc := {
+		"id": id,
+		"name": name,
+		"mmr": MMR_INITIAL,
+		"wins": 0,
+		"losses": 0,
+		"salt": NetCrypto.salt_for(name),
+		"k_hex": k_hex,
+		"created_at": int(Time.get_unix_time_from_system()),
+		"history": [],
+	}
+	_accounts[id] = acc
+	_account_by_name[name] = id
+	_mark_dirty()
+	var session := _issue_session(id)
+	print("DIR auth register user=%s id=%s" % [name, id])
+	_respond(c, 201, {"account": _account_view(acc), "session": session["session"],
+			"expires_at": session["expires_at"]})
+
+
+func _auth_login(c: Dictionary, data: Dictionary) -> void:
+	var name := str(data.get("user", "")).strip_edges().to_lower()
+	if not _auth_limit(c, name):
+		return
+	var k_hex := str(data.get("k_hex", "")).strip_edges().to_lower()
+	var nonce := str(data.get("nonce", "")).strip_edges().to_lower()
+	var proof := str(data.get("proof", "")).strip_edges().to_lower()
+	if _is_locked(name):
+		_respond(c, 429, {"error": "locked"})
+		return
+	if not _valid_hex(k_hex, 64) or not _valid_hex(proof, 64) or not _consume_nonce(nonce):
+		_note_auth_fail(name)
+		_respond(c, 401, {"error": "bad_credentials"})
+		return
+	var id := str(_account_by_name.get(name, ""))
+	var acc: Dictionary = _accounts.get(id, {})
+	if acc.is_empty() or not NetCrypto.hex_equal(NetCrypto.proof_hex(k_hex, nonce), proof) \
+			or not NetCrypto.hex_equal(str(acc.get("k_hex", "")), k_hex):
+		_note_auth_fail(name)
+		_respond(c, 401, {"error": "bad_credentials"})
+		return
+	_auth_fail.erase(name)
+	var session := _issue_session(id)
+	print("DIR auth login user=%s id=%s" % [name, id])
+	_respond(c, 200, {"account": _account_view(acc), "session": session["session"],
+			"expires_at": session["expires_at"]})
+
+
+func _auth_me(c: Dictionary) -> void:
+	var acc := _require_account(c)
+	if acc.is_empty():
+		return
+	_respond(c, 200, {"account": _account_view(acc)})
+
+
+func _leaderboard(c: Dictionary, query: String) -> void:
+	var limit := int(_query_value(query, "limit")) if _query_value(query, "limit") != "" else 20
+	limit = clampi(limit, 1, 100)
+	var all: Array = []
+	for id in _accounts.keys():
+		var acc: Dictionary = _accounts[id]
+		all.append({"id": str(acc["id"]), "name": str(acc["name"]), "mmr": int(acc["mmr"]),
+				"wins": int(acc["wins"]), "losses": int(acc["losses"])})
+	all.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if int(a["mmr"]) != int(b["mmr"]):
+			return int(a["mmr"]) > int(b["mmr"])
+		if int(a["wins"]) != int(b["wins"]):
+			return int(a["wins"]) > int(b["wins"])
+		return str(a["name"]) < str(b["name"]))
+	var players: Array = []
+	for i in mini(limit, all.size()):
+		var row: Dictionary = all[i].duplicate()
+		row["rank"] = i + 1
+		players.append(row)
+	_respond(c, 200, {"players": players})
+
+
+func _history(c: Dictionary) -> void:
+	var acc := _require_account(c)
+	if acc.is_empty():
+		return
+	_respond(c, 200, {"matches": acc.get("history", [])})
+
+
+# ---------------------------------------------------------------- persistence
+
+func _abs_data_path() -> String:
+	if _data_path.begins_with("user://") or _data_path.begins_with("res://"):
+		return ProjectSettings.globalize_path(_data_path)
+	return _data_path
+
+
+func _mark_dirty() -> void:
+	_dirty = true
+	_dirty_ms = Time.get_ticks_msec()
+
+
+func _load_data() -> void:
+	var path := _abs_data_path()
+	if not FileAccess.file_exists(path):
+		return
+	var text := FileAccess.get_file_as_string(path)
+	var parsed = JSON.parse_string(text)
+	var bad := typeof(parsed) != TYPE_DICTIONARY
+	if not bad:
+		var doc: Dictionary = parsed
+		bad = int(doc.get("version", 0)) != DATA_VERSION \
+				or typeof(doc.get("accounts", null)) != TYPE_DICTIONARY
+	if bad:
+		var backup := "%s.corrupt-%d" % [path, int(Time.get_unix_time_from_system())]
+		DirAccess.rename_absolute(path, backup)
+		push_error("DIRECTORY: corrupt data file %s, backup=%s, starting empty" % [path, backup])
+		print("DIRECTORY data corrupt backup=%s" % backup)
+		return
+	var doc2: Dictionary = parsed
+	var accounts: Dictionary = doc2["accounts"]
+	for id in accounts.keys():
+		var acc = accounts[id]
+		if typeof(acc) != TYPE_DICTIONARY:
+			continue
+		if not acc.has("id") or not acc.has("name"):
+			continue
+		acc["mmr"] = int(acc.get("mmr", MMR_INITIAL))
+		acc["wins"] = int(acc.get("wins", 0))
+		acc["losses"] = int(acc.get("losses", 0))
+		if typeof(acc.get("history", [])) != TYPE_ARRAY:
+			acc["history"] = []
+		acc["salt"] = str(acc.get("salt", NetCrypto.salt_for(str(acc["name"]))))
+		acc["k_hex"] = str(acc.get("k_hex", ""))
+		_accounts[str(id)] = acc
+		_account_by_name[str(acc["name"]).to_lower()] = str(id)
+	var sessions = doc2.get("sessions", {})
+	if typeof(sessions) == TYPE_DICTIONARY:
+		var now := int(Time.get_unix_time_from_system())
+		for token in sessions.keys():
+			var s = sessions[token]
+			if typeof(s) != TYPE_DICTIONARY:
+				continue
+			if int(s.get("exp", 0)) <= now or not _accounts.has(str(s.get("account_id", ""))):
+				continue
+			_sessions[str(token)] = s
+	print("DIRECTORY data loaded accounts=%d sessions=%d path=%s" %
+			[_accounts.size(), _sessions.size(), path])
+
+
+func _save_data() -> void:
+	var path := _abs_data_path()
+	var dir := path.get_base_dir()
+	if dir != "":
+		DirAccess.make_dir_recursive_absolute(dir)
+	var doc := {"version": DATA_VERSION, "accounts": _accounts, "sessions": _sessions}
+	var tmp := path + ".tmp"
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
+	if f == null:
+		push_error("DIRECTORY: cannot write %s (%s)" % [tmp, error_string(FileAccess.get_open_error())])
+		return
+	f.store_string(JSON.stringify(doc))
+	f.flush()
+	f.close()
+	if DirAccess.rename_absolute(tmp, path) != OK:
+		DirAccess.remove_absolute(path)
+		if DirAccess.rename_absolute(tmp, path) != OK:
+			push_error("DIRECTORY: atomic rename failed for %s" % path)
+			return
+	_dirty = false
+	_last_save_ms = Time.get_ticks_msec()
+
+
+func _save_tick(now: int) -> void:
+	if not _dirty:
+		return
+	if now - _dirty_ms >= SAVE_IDLE_MS or now - _last_save_ms >= SAVE_PERIOD_MS:
+		_save_data()
+
+
+# ---------------------------------------------------------------- match results / MMR
+
+## Room -> directory match report. Idempotent for the same room_id + batch of player keys:
+## the stored response is replayed and no MMR is applied twice.
+func _internal_result(c: Dictionary, data: Dictionary) -> void:
+	if not _check_secret(c, data):
+		return
+	var room_id := str(data.get("room_id", "")).strip_edges()
+	if room_id == "":
+		_respond(c, 400, {"error": "room_id required"})
+		return
+	var winner := clampi(int(data.get("winner", 0)), 0, 1)
+	var duration_s := maxi(0, int(data.get("duration_s", 0)))
+	var raw_players = data.get("players", [])
+	if typeof(raw_players) != TYPE_ARRAY:
+		_respond(c, 400, {"error": "players required"})
+		return
+	var entries: Array = []
+	var sig_keys: Array[String] = []
+	for p in raw_players:
+		if typeof(p) != TYPE_DICTIONARY:
+			continue
+		var key := str(p.get("key", "")).strip_edges()
+		if key == "":
+			continue
+		var team := clampi(int(p.get("team", 0)), 0, 1)
+		entries.append({"key": key, "team": team})
+		sig_keys.append(key)
+	sig_keys.sort()
+	# Idempotency is room + the batch of player keys (docs/net/ROOMS.md). A rematch in the
+	# same long-lived room with an identical key batch is deliberately ignored.
+	var sig := ",".join(sig_keys)
+	if _results.has(room_id) and str(_results[room_id]["sig"]) == sig:
+		var replay: Dictionary = (_results[room_id]["response"] as Dictionary).duplicate(true)
+		replay["duplicate"] = true
+		_respond(c, 200, replay)
+		print("DIR result duplicate room=%s keys=%d" % [room_id, entries.size()])
+		return
+
+	var team_keys: Array = [[], []]
+	var team_ids: Array = [[], []]
+	for e in entries:
+		var team := int(e["team"])
+		var key := str(e["key"])
+		team_keys[team].append(key)
+		if key.begins_with("a:"):
+			var id := key.substr(2)
+			if _accounts.has(id):
+				team_ids[team].append(id)
+
+	var avg := [0.0, 0.0]
+	for team in 2:
+		var total := 0.0
+		for key in team_keys[team]:
+			var id := str(key).substr(2) if str(key).begins_with("a:") else ""
+			total += float(_accounts[id]["mmr"]) if _accounts.has(id) else float(MMR_INITIAL)
+		avg[team] = total / maxf(1.0, team_keys[team].size())
+
+	var delta := 0
+	if not team_keys[0].is_empty() and not team_keys[1].is_empty():
+		var expected := 1.0 / (1.0 + pow(10.0, (avg[1] - avg[0]) / 400.0))
+		delta = int(round(MMR_K * (1.0 - expected)))
+		delta = maxi(0, delta)
+
+	var updates: Array = []
+	var now_s := int(Time.get_unix_time_from_system())
+	# History shows the short room code clients saw; unknown/test rooms keep their id.
+	var room_label := str(_rooms[room_id]["code"]) if _rooms.has(room_id) else room_id
+	var history_entry_base := {"ts": now_s, "winner": winner, "room": room_label}
+	for team in 2:
+		var signed := delta if team == winner else -delta
+		for id in team_ids[team]:
+			var acc: Dictionary = _accounts[id]
+			var before := int(acc["mmr"])
+			var after := before + signed
+			acc["mmr"] = after
+			if team == winner:
+				acc["wins"] = int(acc["wins"]) + 1
+			else:
+				acc["losses"] = int(acc["losses"]) + 1
+			var entry := history_entry_base.duplicate()
+			entry["team"] = team
+			entry["mmr_before"] = before
+			entry["mmr_after"] = after
+			entry["delta"] = after - before
+			var history: Array = acc.get("history", [])
+			history.push_front(entry)
+			if history.size() > HISTORY_LIMIT:
+				history.resize(HISTORY_LIMIT)
+			acc["history"] = history
+			updates.append({"key": "a:" + id, "before": before, "after": after})
+			print("DIR mmr user=%s team=%d before=%d after=%d delta=%d room=%s" %
+					[str(acc["name"]), team, before, after, after - before, room_id])
+	var response := {"ok": true, "updated": updates.size(), "mmr": updates}
+	_results[room_id] = {"sig": sig, "response": response}
+	_mark_dirty()
+	print("DIR result room=%s winner=%d players=%d updated=%d delta=%d duration=%ds" %
+			[room_id, winner, entries.size(), updates.size(), delta, duration_s])
+	_respond(c, 200, response)
 
 
 # ---------------------------------------------------------------- stats / helpers

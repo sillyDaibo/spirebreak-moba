@@ -12,7 +12,11 @@ extends Node
 
 const DEFAULT_BASE_URL := "http://127.0.0.1:8088"
 
+const NetCrypto := preload("res://scripts/net/crypto.gd")
+
 var base_url := DEFAULT_BASE_URL
+## Bearer token for /queue, /parties, /auth/me and /history. Empty = guest.
+var auth_token := ""
 
 var _http: HTTPRequest
 var _jobs: Array = []
@@ -31,6 +35,10 @@ func set_base_url(url: String) -> void:
 	base_url = url.strip_edges().trim_suffix("/")
 
 
+func set_session(token: String) -> void:
+	auth_token = token.strip_edges()
+
+
 func list_rooms(cb: Callable = Callable()) -> void:
 	_enqueue(HTTPClient.METHOD_GET, "/rooms", "", cb)
 
@@ -39,8 +47,71 @@ func create_room(name: String, cb: Callable = Callable()) -> void:
 	_enqueue(HTTPClient.METHOD_POST, "/rooms", JSON.stringify({"name": name}), cb)
 
 
-func queue(name: String, cb: Callable = Callable()) -> void:
-	_enqueue(HTTPClient.METHOD_POST, "/queue", JSON.stringify({"name": name}), cb)
+func queue(name: String, client_id: String, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_POST, "/queue",
+			JSON.stringify({"name": name, "client_id": client_id}), cb)
+
+
+# ---------------- accounts ----------------
+
+## Full challenge-response login. The password never leaves this process; PBKDF2 runs here
+## (~0.1 s at the default 20k iterations) and only k_hex/proof go over the wire.
+func auth_login(name: String, password: String, cb: Callable = Callable()) -> void:
+	_auth_flow("/auth/login", name, password, cb)
+
+
+func auth_register(name: String, password: String, cb: Callable = Callable()) -> void:
+	_auth_flow("/auth/register", name, password, cb)
+
+
+func _auth_flow(path: String, name: String, password: String, cb: Callable) -> void:
+	var user := name.strip_edges().to_lower()
+	auth_salt(user, func(ok: bool, salt_data: Dictionary, code: int) -> void:
+		if not ok:
+			_deliver_direct(cb, false, salt_data, code)
+			return
+		auth_challenge(func(ok2: bool, ch: Dictionary, code2: int) -> void:
+			if not ok2:
+				_deliver_direct(cb, false, ch, code2)
+				return
+			var salt := str(salt_data.get("salt", ""))
+			var nonce := str(ch.get("nonce", ""))
+			var k_hex := NetCrypto.derive_k_hex(password, user, salt)
+			var proof := NetCrypto.proof_hex(k_hex, nonce)
+			_enqueue(HTTPClient.METHOD_POST, path, JSON.stringify({
+				"user": user, "k_hex": k_hex, "nonce": nonce, "proof": proof,
+			}), func(ok3: bool, data: Dictionary, code3: int) -> void:
+				if ok3 and data.has("session"):
+					set_session(str(data["session"]))
+				_deliver_direct(cb, ok3, data, code3)
+			)
+		)
+	)
+
+
+func auth_salt(name: String, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_GET, "/auth/salt?user=" + name.uri_encode(), "", cb)
+
+
+func auth_challenge(cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_GET, "/auth/challenge", "", cb)
+
+
+func auth_me(cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_GET, "/auth/me", "", cb)
+
+
+func leaderboard(limit: int, cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_GET, "/leaderboard?limit=%d" % limit, "", cb)
+
+
+func history(cb: Callable = Callable()) -> void:
+	_enqueue(HTTPClient.METHOD_GET, "/history", "", cb)
+
+
+static func _deliver_direct(cb: Callable, ok: bool, data: Dictionary, code: int) -> void:
+	if cb.is_valid():
+		cb.call(ok, data, code)
 
 
 func poll_queue(ticket: String, cb: Callable = Callable()) -> void:
@@ -101,6 +172,8 @@ func _pump() -> void:
 	_current = _jobs.pop_front()
 	var url := base_url + str(_current["path"])
 	var headers := PackedStringArray(["Content-Type: application/json"])
+	if auth_token != "":
+		headers.append("Authorization: Bearer " + auth_token)
 	var err := _http.request(url, headers, int(_current["method"]), str(_current["body"]))
 	if err != OK:
 		var job := _current

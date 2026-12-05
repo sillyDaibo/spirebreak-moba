@@ -143,6 +143,41 @@ curl -s http://127.0.0.1:8088/rooms
   `-- --directory=http://39.102.82.181:8088`（Web 用 `#directory=http://...`）覆盖。
 - 日志前缀：目录 `DIR`，房间 `SERVER`，房间心跳 `DIRREPORT`。
 
+### 2.3 账号 / 天梯数据（备份与恢复）
+
+账号、MMR、胜负和最近 20 场历史保存在目录主机的
+**`/var/lib/spirebreak/directory.json`**（systemd `StateDirectory=spirebreak` 创建）。
+写入是原子的（临时文件 + rename），部署脚本只 `mkdir -p` 并保留已有文件，**不会清空**。
+
+备份（建议每次更新/改 secret 前都做一次）：
+
+```bash
+# 在目标机上
+systemctl stop spirebreak-directory.service
+cp -a /var/lib/spirebreak/directory.json \
+      /var/lib/spirebreak/directory-$(date +%Y%m%d-%H%M%S).json
+systemctl start spirebreak-directory.service
+# 也可以直接热备份：原子 rename 保证读到的要么是旧文件要么是新文件
+cp -a /var/lib/spirebreak/directory.json /root/directory-backup.json
+```
+
+恢复：
+
+```bash
+systemctl stop spirebreak-directory.service
+cp -a /root/directory-backup.json /var/lib/spirebreak/directory.json
+chmod 644 /var/lib/spirebreak/directory.json
+systemctl start spirebreak-directory.service
+curl -s http://127.0.0.1:8088/health
+journalctl -u spirebreak-directory.service -n 20 --no-pager   # 看 data loaded accounts=...
+```
+
+- 文件损坏时目录不会崩溃：启动会把它改名为 `directory.json.corrupt-<ts>`，打印
+  `DIRECTORY data corrupt Backup=...`，以空库启动。恢复时先停服务，再把备份复制回去。
+- 替换 `SPIREBREAK_DIR_SECRET` 会让所有 session 失效（玩家需重新登录），但账号和
+  MMR 不受影响（salt 只由用户名决定）。因此改 secret 不需要重建数据库。
+- 回滚代码不会动 `/var/lib/spirebreak/`；旧的 `directory.json` 继续可用。
+
 ---
 
 ## 3. 日常更新

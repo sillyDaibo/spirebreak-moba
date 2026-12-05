@@ -79,6 +79,7 @@ func _initialize() -> void:
 		reporter.setup(server, str(opts["directory_url"]), str(opts["secret"]),
 				str(opts["room_id"]), int(opts["port"]))
 		root.add_child(reporter)
+		server.match_finished.connect(_on_match_finished)
 
 	started_ms = Time.get_ticks_msec()
 	last_report_ms = started_ms
@@ -107,6 +108,15 @@ func _process(_delta: float) -> bool:
 		last_report_ms = now
 		_print_stats(now)
 	return false
+
+
+## Report the finished match to the directory; MMR/history are written there, not here.
+func _on_match_finished(winner: int, _reason: String) -> void:
+	if reporter == null:
+		return
+	reporter.queue_result(winner, server.last_result_players, server.last_match_duration_s)
+	print("ACCT queued players=%d winner=%d duration=%ds" %
+			[server.last_result_players.size(), winner, server.last_match_duration_s])
 
 
 func _print_stats(now: int) -> void:

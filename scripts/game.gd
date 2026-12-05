@@ -14,9 +14,11 @@ var version := "0.5"
 ## Persisted room-browser settings (same user://settings.cfg as the audio sliders).
 var net_directory := ""
 var player_name := ""
-## Persistent anonymous identity (32 hex chars). Binds party membership and queue tickets;
-## Phase 4 will replace it with an account id but keeps the HTTP field name `client_id`.
+## Persistent anonymous identity (32 hex chars). Binds party membership and queue tickets.
 var client_id := ""
+## Directory account session + display name (empty = guest). MMR lives on the directory.
+var session := ""
+var account_name := ""
 var sfx_volume := 1.0
 ## Fresh installs start the music at 25% (slider position); a saved setting always wins.
 var music_volume := 0.25
@@ -57,6 +59,8 @@ func _load_settings() -> void:
 		net_directory = str(cfg.get_value("net", "directory", net_directory))
 		player_name = str(cfg.get_value("net", "player_name", player_name))
 		client_id = str(cfg.get_value("net", "client_id", client_id))
+		session = str(cfg.get_value("net", "session", session))
+		account_name = str(cfg.get_value("net", "account_name", account_name))
 	if client_id == "":
 		client_id = _new_client_id()
 		_save_settings()
@@ -69,6 +73,8 @@ func _save_settings() -> void:
 	cfg.set_value("net", "directory", net_directory)
 	cfg.set_value("net", "player_name", player_name)
 	cfg.set_value("net", "client_id", client_id)
+	cfg.set_value("net", "session", session)
+	cfg.set_value("net", "account_name", account_name)
 	cfg.save(SETTINGS_PATH)
 
 
@@ -91,6 +97,18 @@ func set_net_directory(url: String) -> void:
 
 func set_player_name(name: String) -> void:
 	player_name = name
+	_save_settings()
+
+
+func set_account_session(token: String, name: String) -> void:
+	session = token
+	account_name = name
+	_save_settings()
+
+
+func clear_account_session() -> void:
+	session = ""
+	account_name = ""
 	_save_settings()
 
 
