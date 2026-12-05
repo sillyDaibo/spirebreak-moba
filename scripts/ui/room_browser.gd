@@ -5,7 +5,7 @@ extends Control
 ## chosen, the normal NetClient ENet path takes over and net_lobby.tscn is shown. DIRECT IP
 ## goes straight to the old lobby, so the manual host:port path is never removed.
 
-const DEFAULT_DIRECTORY := "http://127.0.0.1:8088"
+const DEFAULT_DIRECTORY := "http://39.102.82.181:8088"
 const MAX_MATCH_SLOTS := 10
 const REFRESH_MS := 2000
 const QUEUE_POLL_MS := 1000
@@ -23,6 +23,7 @@ var create_btn: Button
 var code_input: LineEdit
 var join_code_btn: Button
 var refresh_btn: Button
+var directory_input: LineEdit
 
 var _ticket := ""
 var _queue_started_ms := 0
@@ -52,14 +53,36 @@ func _exit_tree() -> void:
 	_unwire_client()
 
 
+## Priority: -- --directory=URL > saved settings > public default.
 func _directory_url() -> String:
 	var game := get_node_or_null("/root/Game")
 	if game != null:
 		var args: Dictionary = game.debug_args
 		for key in ["directory", "--directory"]:
 			if args.has(key):
-				return str(args[key])
+				var cli := str(args[key]).strip_edges()
+				if cli != "":
+					return cli
+		var saved := str(game.get("net_directory")).strip_edges()
+		if saved != "":
+			return saved
 	return DEFAULT_DIRECTORY
+
+
+## Priority: saved settings > -- --name= > "Player".
+func _player_name() -> String:
+	var game := get_node_or_null("/root/Game")
+	if game != null:
+		var saved := str(game.get("player_name")).strip_edges()
+		if saved != "":
+			return saved
+		var args: Dictionary = game.debug_args
+		for key in ["name", "--name"]:
+			if args.has(key):
+				var cli := str(args[key]).strip_edges()
+				if cli != "":
+					return cli
+	return "Player"
 
 
 func _build_ui() -> void:
@@ -96,6 +119,26 @@ func _build_ui() -> void:
 	back.pressed.connect(func() -> void:
 		get_tree().change_scene_to_file("res://scenes/title.tscn"))
 	head.add_child(back)
+
+	var server_row := HBoxContainer.new()
+	server_row.add_theme_constant_override("separation", 10)
+	col.add_child(server_row)
+	var server_label := MatchHud.make_label("SERVER", 18, Color(1, 1, 1, 0.65))
+	server_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	server_label.custom_minimum_size = Vector2(76, 40)
+	server_row.add_child(server_label)
+	directory_input = LineEdit.new()
+	directory_input.text = directory.base_url
+	directory_input.custom_minimum_size = Vector2(0, 40)
+	directory_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	directory_input.add_theme_font_size_override("font_size", 18)
+	directory_input.text_submitted.connect(func(_t: String) -> void: _on_apply_directory())
+	server_row.add_child(directory_input)
+	var apply_btn := MatchHud.make_button("APPLY", Color("2f7d9d"), 110.0)
+	apply_btn.custom_minimum_size = Vector2(110, 40)
+	apply_btn.add_theme_font_size_override("font_size", 18)
+	apply_btn.pressed.connect(_on_apply_directory)
+	server_row.add_child(apply_btn)
 
 	var body := HBoxContainer.new()
 	body.add_theme_constant_override("separation", 28)
@@ -190,6 +233,22 @@ func _refresh_rooms() -> void:
 	directory.list_rooms(_on_rooms)
 
 
+func _on_apply_directory() -> void:
+	var url := directory_input.text.strip_edges()
+	if url == "" or not (url.begins_with("http://") or url.begins_with("https://")):
+		status.text = "Server URL must start with http:// or https://"
+		return
+	url = url.trim_suffix("/")
+	directory_input.text = url
+	directory.set_base_url(url)
+	var game := get_node_or_null("/root/Game")
+	if game != null and game.has_method("set_net_directory"):
+		game.set_net_directory(url)
+	status.text = "Using directory " + url
+	_next_refresh_ms = Time.get_ticks_msec() + REFRESH_MS
+	_refresh_rooms()
+
+
 func _on_rooms(ok: bool, data: Dictionary, _code: int) -> void:
 	if not ok:
 		capacity_label.text = ""
@@ -253,7 +312,7 @@ func _on_queue_pressed() -> void:
 		return
 	queue_btn.disabled = true
 	status.text = "Joining the queue..."
-	directory.queue("player", _on_queued)
+	directory.queue(_player_name(), _on_queued)
 
 
 func _on_queued(ok: bool, data: Dictionary, _code: int) -> void:
@@ -303,7 +362,7 @@ func _on_create_pressed() -> void:
 	Sfx.play("click", -4.0)
 	create_btn.disabled = true
 	status.text = "Creating room..."
-	directory.create_room("player's room", _on_created)
+	directory.create_room("%s's room" % _player_name(), _on_created)
 
 
 func _on_created(ok: bool, data: Dictionary, _code: int) -> void:
