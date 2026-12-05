@@ -23,6 +23,7 @@ const MSG_PICK := 0x21
 const MSG_READY := 0x22
 const MSG_START := 0x23
 const MSG_RESUME := 0x24
+const MSG_JOIN := 0x25
 
 const MSG_WELCOME := 0x30
 const MSG_LOBBY := 0x31
@@ -34,6 +35,7 @@ const REJECT_FULL := 1
 const REJECT_VERSION := 2
 const REJECT_NOT_HOST := 3
 const REJECT_RUNNING := 4
+const REJECT_BAD_TICKET := 5
 
 const RESUME_FAIL_UNKNOWN := 1
 const RESUME_FAIL_EXPIRED := 2
@@ -58,6 +60,10 @@ var reconnect_grace := 30.0
 ## 0 disables auto-start (manual host START / all-ready keeps working).
 var expected_players := 0
 var autostart_wait := 10.0
+## Shared directory secret + this room's id, used to validate JOIN tickets. Empty secret
+## disables JOIN (direct-IP / standalone rooms keep working).
+var secret := ""
+var room_id := ""
 ## Test-only artificial link latency in ms (default 0). Incoming peer packets and outgoing
 ## sends are both held this long, which makes the server look like a real remote host.
 var latency_ms := 0
@@ -111,6 +117,16 @@ var _kick_at := {}
 var _pending_welcome := {}
 ## Peers that already received WELCOME in this connection (avoids a duplicate on late HELLO).
 var _welcomed := {}
+## JOIN bookkeeping: peer_id -> validated team / client id, and the last moment a peer may
+## wait for a free slot in its reserved half before it is rejected as FULL.
+var _join_team := {}
+var _join_deadline := {}
+var _hello_seen := {}
+var tickets_ok := 0
+var tickets_bad := 0
+
+## How long a validated JOIN may wait for its team half to free a slot.
+const JOIN_WAIT_MS := 5000
 
 
 func _ready() -> void:
@@ -159,6 +175,8 @@ func _process(delta: float) -> void:
 			if now2 >= int(_resume_wait_at[id]):
 				_resume_wait_at.erase(id)
 				_reject_resume_wait(int(id))
+	if not _join_deadline.is_empty():
+		_retry_join_waits()
 	_check_grace()
 	if state == State.LOBBY:
 		_check_expected_start()
@@ -221,6 +239,9 @@ func _on_peer_disconnected(id: int) -> void:
 	_kick_at.erase(id)
 	_pending_welcome.erase(id)
 	_welcomed.erase(id)
+	_join_team.erase(id)
+	_join_deadline.erase(id)
+	_hello_seen.erase(id)
 	if _resume_peers.has(id):
 		_resume_peers.erase(id)
 		_resume_wait_at.erase(id)
@@ -386,7 +407,7 @@ func _dispatch(id: int, bytes: PackedByteArray) -> void:
 	if type == RAW_PREFIX and _looks_like_payload(bytes.slice(1)):
 		_dispatch(id, bytes.slice(1))
 		return
-	if type >= 0x20 and type <= 0x24:
+	if type >= 0x20 and type <= 0x25:
 		_handle_lobby(id, bytes)
 	elif type >= 1 and type <= 9:
 		_handle_commands(id, bytes)
@@ -398,7 +419,7 @@ func _looks_like_payload(bytes: PackedByteArray) -> bool:
 	if bytes.is_empty():
 		return false
 	var t := bytes.decode_u8(0)
-	if t >= 0x20 and t <= 0x24:
+	if t >= 0x20 and t <= 0x25:
 		return bytes.size() >= 2
 	if t >= 1 and t <= 9:
 		return _commands_fit(bytes)
@@ -438,6 +459,10 @@ func _handle_lobby(id: int, bytes: PackedByteArray) -> void:
 	if type == MSG_RESUME:
 		_handle_resume(id, bytes)
 		return
+	if type == MSG_JOIN:
+		# JOIN precedes HELLO and may arrive before the peer is bound to a slot.
+		_handle_join(id, bytes)
+		return
 	if _resume_peers.has(id):
 		# A mid-match connection that did not ask to resume is an ordinary newcomer.
 		_reject_resume_wait(id)
@@ -456,7 +481,145 @@ func _handle_lobby(id: int, bytes: PackedByteArray) -> void:
 			_handle_start(slot)
 
 
+## Validates the opaque directory ticket and reserves the requested team half. A bad ticket is
+## REJECT 5 and a deferred disconnect; no ticket (old client) keeps the free-slot behaviour.
+func _handle_join(id: int, bytes: PackedByteArray) -> void:
+	var decoded = NetProtocol.decode_join(bytes)
+	if decoded == null:
+		_reject_join(id, "malformed_packet")
+		return
+	var res := JoinTicket.validate(secret, room_id, str(decoded["ticket"]))
+	if not bool(res.get("ok", false)):
+		_reject_join(id, str(res.get("reason", "bad_ticket")))
+		return
+	tickets_ok += 1
+	_join_team[id] = int(res["team"])
+	_join_deadline[id] = Time.get_ticks_msec() + JOIN_WAIT_MS
+	print("SERVER join ticket peer=%d team=%d client=%s room=%s" %
+			[id, int(res["team"]), str(res["client_id"]), room_id])
+	_try_assign_team(id)
+
+
+func _reject_join(id: int, reason: String) -> void:
+	tickets_bad += 1
+	print("SERVER join reject peer=%d reason=%s" % [id, reason])
+	_send_raw(id, _reject_packet(REJECT_BAD_TICKET), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+	_kick_deferred(id)
+
+
+## Moves a JOIN peer into a free slot of its team half. Returns true when it is already there.
+func _try_assign_team(id: int) -> bool:
+	if not peers.has(id):
+		return false
+	var team := int(_join_team.get(id, -1))
+	if team < 0:
+		return true
+	var cur := int(peers[id])
+	if _team_of(cur) == team:
+		_join_deadline.erase(id)
+		return true
+	var target := _free_slot_in_team(team)
+	if target < 0:
+		# Both halves can be full yet every peer sits in the wrong one: swap with a peer that
+		# wants the opposite half instead of timing out.
+		var other := _find_reverse_peer(team)
+		if other < 0:
+			return false
+		_swap_peer_slots(id, cur, other)
+		_join_deadline.erase(id)
+		if _hello_seen.has(id):
+			_welcome(other)
+			_broadcast_lobby()
+		return true
+	_move_peer_slot(id, cur, target)
+	_join_deadline.erase(id)
+	if _hello_seen.has(id):
+		_welcome(target)
+		_broadcast_lobby()
+	return true
+
+
+func _free_slot_in_team(team: int) -> int:
+	for s in TEAM_SIZE:
+		var slot := team * TEAM_SIZE + s
+		if int(slots[slot]["peer"]) == 0:
+			return slot
+	return -1
+
+
+## A slot in `team`'s half whose peer validated for the other team.
+func _find_reverse_peer(team: int) -> int:
+	for s in TEAM_SIZE:
+		var slot := team * TEAM_SIZE + s
+		var pid := int(slots[slot]["peer"])
+		if pid != 0 and int(_join_team.get(pid, -1)) == 1 - team:
+			return slot
+	return -1
+
+
+func _swap_peer_slots(id: int, id_slot: int, other_slot: int) -> void:
+	var other_id := int(slots[other_slot]["peer"])
+	var a: Dictionary = slots[id_slot].duplicate()
+	var b: Dictionary = slots[other_slot].duplicate()
+	a["peer"] = id
+	b["peer"] = other_id
+	slots[other_slot] = a
+	slots[id_slot] = b
+	peers[id] = other_slot
+	peers[other_id] = id_slot
+	var ta := int(a["token"])
+	var tb := int(b["token"])
+	if ta != 0:
+		tokens[ta] = other_slot
+	if tb != 0:
+		tokens[tb] = id_slot
+	# The peer we swapped with now sits in its own reserved half too.
+	_join_deadline.erase(other_id)
+	if _hello_seen.has(other_id):
+		_welcome(id_slot)
+	print("SERVER team swap peer=%d<->%d slots=%d<->%d" % [id, other_id, id_slot, other_slot])
+
+
+## Preserves the slot's identity (name/pick/token) while moving the peer to another half.
+func _move_peer_slot(id: int, from_slot: int, to_slot: int) -> void:
+	var keep: Dictionary = slots[from_slot].duplicate()
+	var token := int(keep["token"])
+	if token != 0:
+		tokens.erase(token)
+	slots[from_slot]["peer"] = 0
+	slots[from_slot]["name"] = ""
+	slots[from_slot]["pick"] = 255
+	slots[from_slot]["ready"] = false
+	slots[from_slot]["token"] = 0
+	slots[from_slot]["disconnected_at"] = 0
+	keep["peer"] = id
+	slots[to_slot] = keep
+	peers[id] = to_slot
+	if token != 0:
+		tokens[token] = to_slot
+	print("SERVER team slot peer=%d %d->%d team=%d" % [id, from_slot, to_slot, _team_of(to_slot)])
+
+
+func _retry_join_waits() -> void:
+	var now := Time.get_ticks_msec()
+	for id in _join_deadline.keys():
+		var pid := int(id)
+		if not peers.has(pid):
+			_join_deadline.erase(pid)
+			_join_team.erase(pid)
+			continue
+		if _try_assign_team(pid):
+			continue
+		if now >= int(_join_deadline[pid]):
+			_join_deadline.erase(pid)
+			_join_team.erase(pid)
+			print("SERVER join wait full peer=%d" % pid)
+			_send_raw(pid, _reject_packet(REJECT_FULL), MultiplayerPeer.TRANSFER_MODE_RELIABLE)
+			_kick_deferred(pid)
+
+
 func _handle_hello(slot: int, bytes: PackedByteArray) -> void:
+	_hello_seen[int(slots[slot]["peer"])] = true
 	var name := ""
 	if bytes.size() >= 3:
 		var n := mini(int(bytes.decode_u8(2)), bytes.size() - 3)
@@ -464,6 +627,13 @@ func _handle_hello(slot: int, bytes: PackedByteArray) -> void:
 	name = _sanitize_name(name)
 	if name != "":
 		slots[slot]["name"] = name
+	var pid := int(slots[slot]["peer"])
+	if _join_team.has(pid) and _team_of(slot) != int(_join_team[pid]):
+		if not _try_assign_team(pid):
+			print("SERVER hello waiting for team-slot peer=%d team=%d" %
+					[pid, int(_join_team[pid])])
+			return
+		slot = int(peers[pid])
 	if int(slots[slot]["token"]) == 0:
 		var token := _new_token()
 		slots[slot]["token"] = token
@@ -629,8 +799,16 @@ func _check_expected_start() -> void:
 	var now := Time.get_ticks_msec()
 	if _first_human_ms == 0:
 		_first_human_ms = now
-	if humans >= expected_players \
-			or now - _first_human_ms >= int(autostart_wait * 1000.0):
+	if humans >= expected_players:
+		# The last matched peer may still be resolving its JOIN team slot or sending HELLO;
+		# starting now would emit MATCH_START before its WELCOME. Wait for assignment (the
+		# autostart_wait timeout below still bounds a peer that never sends HELLO).
+		var assigned := _join_deadline.is_empty() and _welcomed.size() >= humans
+		if not assigned and now - _first_human_ms < int(autostart_wait * 1000.0):
+			return
+		_start_match()
+		return
+	if now - _first_human_ms >= int(autostart_wait * 1000.0):
 		_start_match()
 
 
@@ -950,4 +1128,6 @@ func stats() -> Dictionary:
 		"resume_ok": resume_ok,
 		"resume_fail": resume_fail,
 		"grace_expired": grace_expired,
+		"tickets_ok": tickets_ok,
+		"tickets_bad": tickets_bad,
 	}

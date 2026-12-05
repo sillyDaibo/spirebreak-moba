@@ -16,6 +16,8 @@ extends SceneTree
 ##   exit_ms=0      gracefully disconnect and quit after N ms from start (idle/reap tests)
 ##   name=fake       HELLO name
 ##   resume_token=0  skip HELLO and send RESUME with this u32 token (manual reconnect test)
+##   join_ticket=..  send JOIN(ticket) before HELLO so the room reserves the team half
+##   team=-1         assert the WELCOME slot belongs to this team (-1 = no check)
 ##   timeout=2400    give up after N seconds
 ##   move_ms=50      command rate (20 Hz)
 ##
@@ -41,6 +43,8 @@ var opts := {
 	"lobby_ms": "0",
 	"exit_ms": "0",
 	"resume_token": "0",
+	"join_ticket": "",
+	"team": "-1",
 }
 
 var api: SceneMultiplayer
@@ -196,6 +200,8 @@ func _on_connected() -> void:
 	if resume_token != 0:
 		_send_resume(resume_token)
 	else:
+		if str(opts["join_ticket"]) != "":
+			_send_join(str(opts["join_ticket"]))
 		_send_hello()
 
 
@@ -219,6 +225,11 @@ func _fail(reason: String) -> void:
 	if peer != null:
 		peer.close()
 	quit(1)
+
+
+func _send_join(ticket: String) -> void:
+	print("FAKE sending JOIN ticket_bytes=%d" % ticket.length())
+	_send(NetProtocol.encode_join(ticket), RELIABLE)
 
 
 func _send_hello() -> void:
@@ -354,6 +365,10 @@ func _on_welcome(b: PackedByteArray) -> void:
 	connect_ms = Time.get_ticks_msec() - connect_start_ms
 	print("FAKE welcome slot=%d team=%s host=%d token=%08x connect_ms=%d" %
 			[slot, "DAWN" if team == 0 else "DUSK", int(info["is_host"]), token, connect_ms])
+	var want_team := int(opts["team"])
+	if want_team >= 0 and team != want_team:
+		_fail("welcome team=%d expected %d (slot %d)" % [team, want_team, slot])
+		return
 	_prepare_targets()
 	_send_pick()
 	if str(opts["auto"]) != "1":
@@ -431,6 +446,8 @@ func _on_reject(b: PackedByteArray) -> void:
 			_fail("server full")
 		GameServer.REJECT_VERSION:
 			_fail("protocol version mismatch")
+		GameServer.REJECT_BAD_TICKET:
+			_fail("join ticket rejected")
 		_:
 			print("FAKE reject code=%d" % code)
 

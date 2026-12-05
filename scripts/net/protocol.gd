@@ -66,6 +66,9 @@ const LOBBY_MSG_PICK := 0x21
 const LOBBY_MSG_READY := 0x22
 const LOBBY_MSG_START := 0x23
 const LOBBY_MSG_RESUME := 0x24
+## JOIN arrives before HELLO on a directory-matched connection: an opaque match ticket that
+## reserves a team half. Older clients never send it.
+const LOBBY_MSG_JOIN := 0x25
 const LOBBY_MSG_WELCOME := 0x30
 const LOBBY_MSG_LOBBY := 0x31
 const LOBBY_MSG_REJECT := 0x32
@@ -75,6 +78,9 @@ const LOBBY_MSG_RESUME_FAIL := 0x35
 ## RESUME_FAIL.code
 const RESUME_FAIL_UNKNOWN := 1
 const RESUME_FAIL_EXPIRED := 2
+
+## REJECT.code for an invalid / expired / tampered JOIN ticket.
+const REJECT_BAD_TICKET := 5
 
 
 # ---------------- lobby + reconnect messages ----------------
@@ -112,6 +118,30 @@ static func decode_welcome(bytes: PackedByteArray, offset := 0) -> Variant:
 			"token": 0,
 		}
 	return null
+
+
+## JOIN: u16 len, len x UTF-8 ticket bytes. Sent before HELLO (reliable).
+static func encode_join(ticket: String) -> PackedByteArray:
+	var raw := ticket.to_utf8_buffer()
+	var n := mini(raw.size(), 65535)
+	var b := PackedByteArray()
+	b.resize(4 + n)
+	b.encode_u8(0, LOBBY_MSG_JOIN)
+	b.encode_u8(1, EVENT_VERSION)
+	b.encode_u16(2, n)
+	for i in n:
+		b.encode_u8(4 + i, raw[i])
+	return b
+
+
+## Returns {"ticket": String} or null.
+static func decode_join(bytes: PackedByteArray, offset := 0) -> Variant:
+	if not _lobby_header_ok(bytes, offset, LOBBY_MSG_JOIN) or offset + 4 > bytes.size():
+		return null
+	var n := bytes.decode_u16(offset + 2)
+	if offset + 4 + n > bytes.size():
+		return null
+	return {"ticket": bytes.slice(offset + 4, offset + 4 + n).get_string_from_utf8()}
 
 
 ## RESUME: u32 token.

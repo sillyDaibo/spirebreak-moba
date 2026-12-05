@@ -364,6 +364,19 @@ func _test_lobby_messages() -> void:
 		w_trunc.resize(cut)
 		_check_eq(NetProtocol.decode_welcome(w_trunc), null, "WELCOME truncated at %d" % cut)
 
+	var j := NetProtocol.encode_join("abc.def-_123")
+	_check_eq(j.size(), 4 + 12, "JOIN size")
+	_check_eq(NetProtocol.decode_join(j), {"ticket": "abc.def-_123"}, "JOIN roundtrip")
+	var j_bad := j.duplicate()
+	j_bad[1] = 9
+	_check_eq(NetProtocol.decode_join(j_bad), null, "JOIN bad version")
+	var j_trunc := j.duplicate()
+	j_trunc.resize(j.size() - 1)
+	_check_eq(NetProtocol.decode_join(j_trunc), null, "JOIN truncated payload")
+	var j_short := j.duplicate()
+	j_short.resize(3)
+	_check_eq(NetProtocol.decode_join(j_short), null, "JOIN truncated header")
+
 	var r := NetProtocol.encode_resume(0xDEADBEEF)
 	_check_eq(r.size(), 6, "RESUME size")
 	_check_eq(NetProtocol.decode_resume(r), {"token": 0xDEADBEEF}, "RESUME roundtrip")

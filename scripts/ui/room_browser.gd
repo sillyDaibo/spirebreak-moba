@@ -9,6 +9,7 @@ const DEFAULT_DIRECTORY := "http://39.102.82.181:8088"
 const MAX_MATCH_SLOTS := 10
 const REFRESH_MS := 2000
 const QUEUE_POLL_MS := 1000
+const PARTY_POLL_MS := 2000
 const JOIN_TIMEOUT_MS := 12000
 const JOIN_RETRY_MS := 700
 
@@ -25,10 +26,27 @@ var join_code_btn: Button
 var refresh_btn: Button
 var directory_input: LineEdit
 
+var party_idle_box: VBoxContainer
+var party_active_box: VBoxContainer
+var party_code_input: LineEdit
+var party_create_btn: Button
+var party_join_btn: Button
+var party_leave_btn: Button
+var party_queue_btn: Button
+var party_code_label: Label
+var party_members_label: Label
+
 var _ticket := ""
 var _queue_started_ms := 0
 var _next_refresh_ms := 0
 var _next_poll_ms := 0
+
+var _party_code := ""
+var _party_leader := false
+var _party_state := ""
+var _party_members: Array = []
+var _party_matched := false
+var _next_party_poll_ms := 0
 
 var _joining := false
 var _join_host := ""
@@ -51,6 +69,10 @@ func _ready() -> void:
 
 func _exit_tree() -> void:
 	_unwire_client()
+	# Best effort: tell the directory this member is gone. A crash/exit without this request
+	# leaves the party to the --party-ttl expiry (see docs/net/ROOMS.md).
+	if _party_code != "" and not _party_matched and is_instance_valid(directory):
+		directory.leave_party(_party_code, _client_id())
 
 
 ## Priority: -- --directory=URL > saved settings > public default.
@@ -83,6 +105,16 @@ func _player_name() -> String:
 				if cli != "":
 					return cli
 	return "Player"
+
+
+## Persistent anonymous identity; every party / queue request carries it.
+func _client_id() -> String:
+	var game := get_node_or_null("/root/Game")
+	if game != null:
+		var cid := str(game.get("client_id")).strip_edges()
+		if cid != "":
+			return cid
+	return "local"
 
 
 func _build_ui() -> void:
@@ -204,6 +236,71 @@ func _build_ui() -> void:
 	join_code_btn.pressed.connect(_on_join_code)
 	right.add_child(join_code_btn)
 
+	var party_head := MatchHud.make_label("PARTY", 22, Color("c48bff"))
+	party_head.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	right.add_child(party_head)
+
+	party_idle_box = VBoxContainer.new()
+	party_idle_box.add_theme_constant_override("separation", 8)
+	right.add_child(party_idle_box)
+	party_create_btn = MatchHud.make_button("CREATE PARTY", Color("6b3fb0"), 320.0)
+	party_create_btn.custom_minimum_size = Vector2(320, 44)
+	party_create_btn.add_theme_font_size_override("font_size", 20)
+	party_create_btn.pressed.connect(_on_party_create)
+	party_idle_box.add_child(party_create_btn)
+	var party_join_row := HBoxContainer.new()
+	party_join_row.add_theme_constant_override("separation", 8)
+	party_idle_box.add_child(party_join_row)
+	party_code_input = LineEdit.new()
+	party_code_input.custom_minimum_size = Vector2(0, 44)
+	party_code_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	party_code_input.max_length = 4
+	party_code_input.placeholder_text = "party code"
+	party_code_input.add_theme_font_size_override("font_size", 20)
+	party_code_input.text_submitted.connect(func(_t: String) -> void: _on_party_join())
+	party_join_row.add_child(party_code_input)
+	party_join_btn = MatchHud.make_button("JOIN PARTY", Color("6b3fb0"), 150.0)
+	party_join_btn.custom_minimum_size = Vector2(150, 44)
+	party_join_btn.add_theme_font_size_override("font_size", 18)
+	party_join_btn.pressed.connect(_on_party_join)
+	party_join_row.add_child(party_join_btn)
+
+	party_active_box = VBoxContainer.new()
+	party_active_box.add_theme_constant_override("separation", 6)
+	party_active_box.visible = false
+	right.add_child(party_active_box)
+	var code_row := HBoxContainer.new()
+	code_row.add_theme_constant_override("separation", 8)
+	party_active_box.add_child(code_row)
+	party_code_label = MatchHud.make_label("", 20, Color("c48bff"))
+	party_code_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	party_code_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	code_row.add_child(party_code_label)
+	var copy_btn := MatchHud.make_button("COPY", Color("4a3a6b"), 82.0)
+	copy_btn.custom_minimum_size = Vector2(82, 34)
+	copy_btn.add_theme_font_size_override("font_size", 15)
+	copy_btn.pressed.connect(_on_party_copy)
+	code_row.add_child(copy_btn)
+	party_members_label = MatchHud.make_label("", 16, Color(1, 1, 1, 0.8))
+	party_members_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	party_members_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	party_members_label.custom_minimum_size = Vector2(320, 0)
+	party_active_box.add_child(party_members_label)
+	var party_actions := HBoxContainer.new()
+	party_actions.add_theme_constant_override("separation", 8)
+	party_active_box.add_child(party_actions)
+	party_queue_btn = MatchHud.make_button("QUEUE AS PARTY", Color("2f9d5a"), 200.0)
+	party_queue_btn.custom_minimum_size = Vector2(200, 44)
+	party_queue_btn.add_theme_font_size_override("font_size", 17)
+	party_queue_btn.pressed.connect(_on_party_queue)
+	party_actions.add_child(party_queue_btn)
+	party_leave_btn = MatchHud.make_button("LEAVE", Color("8a3b3b"), 108.0)
+	party_leave_btn.custom_minimum_size = Vector2(108, 44)
+	party_leave_btn.add_theme_font_size_override("font_size", 17)
+	party_leave_btn.pressed.connect(_on_party_leave)
+	party_actions.add_child(party_leave_btn)
+	_refresh_party_ui()
+
 	status = MatchHud.make_label("Connecting to directory...", 18, Color(1, 1, 1, 0.75))
 	status.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
 	status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -218,6 +315,9 @@ func _process(_delta: float) -> void:
 	if _ticket != "" and now >= _next_poll_ms:
 		_next_poll_ms = now + QUEUE_POLL_MS
 		_poll_ticket()
+	if _party_code != "" and not _party_matched and now >= _next_party_poll_ms:
+		_next_party_poll_ms = now + PARTY_POLL_MS
+		_poll_party()
 	if _joining and now >= _join_next_ms and _join_attempts < 10:
 		_join_next_ms = now + JOIN_RETRY_MS
 		if client != null and not client.online and not client.connecting:
@@ -302,6 +402,9 @@ func _on_room_pressed(room: Dictionary) -> void:
 
 func _on_queue_pressed() -> void:
 	Sfx.play("click", -4.0)
+	if _party_code != "":
+		status.text = "You are in a party — the leader queues it, or leave it first"
+		return
 	if _ticket != "":
 		var cancel_ticket := _ticket
 		_ticket = ""
@@ -349,11 +452,190 @@ func _on_ticket(ok: bool, data: Dictionary, _code: int) -> void:
 		queue_btn.text = "QUICK MATCH"
 		var room: Dictionary = data.get("room", {})
 		status.text = "Match found! Joining room %s..." % str(room.get("code", ""))
-		_begin_join(str(room.get("host", "")), int(room.get("port", 0)), str(room.get("code", "")))
+		_begin_join(str(room.get("host", "")), int(room.get("port", 0)), str(room.get("code", "")),
+				int(data.get("team", -1)), str(data.get("join_ticket", "")))
 		return
 	_ticket = ""
 	queue_btn.text = "QUICK MATCH"
 	status.text = "Search expired — try again"
+
+
+# ---------------------------------------------------------------- party
+
+func _on_party_create() -> void:
+	Sfx.play("click", -4.0)
+	party_create_btn.disabled = true
+	status.text = "Creating party..."
+	directory.create_party(_player_name(), _client_id(), _on_party_created)
+
+
+func _on_party_created(ok: bool, data: Dictionary, _code: int) -> void:
+	party_create_btn.disabled = false
+	if not ok:
+		status.text = "Create party failed: " + str(data.get("error", "directory unreachable"))
+		return
+	_party_code = str(data.get("code", "")).to_lower()
+	_party_leader = bool(data.get("leader", true))
+	_party_state = "IDLE"
+	_party_matched = false
+	_apply_party_members(data)
+	_next_party_poll_ms = Time.get_ticks_msec() + PARTY_POLL_MS
+	_refresh_party_ui()
+	status.text = "Party %s created — share the code" % _party_code.to_upper()
+
+
+func _on_party_join() -> void:
+	Sfx.play("click", -4.0)
+	var code := party_code_input.text.strip_edges().to_lower()
+	if code.length() != 4:
+		status.text = "Party code is 4 characters"
+		return
+	party_join_btn.disabled = true
+	status.text = "Joining party %s..." % code.to_upper()
+	directory.join_party(code, _player_name(), _client_id(), _on_party_joined)
+
+
+func _on_party_joined(ok: bool, data: Dictionary, _code: int) -> void:
+	party_join_btn.disabled = false
+	if not ok:
+		var why := str(data.get("error", "join failed"))
+		status.text = "Join party failed: " + ("party is full" if why == "party_full" else why)
+		return
+	_party_code = str(data.get("code", "")).to_lower()
+	_party_leader = bool(data.get("leader", false))
+	_party_state = "IDLE"
+	_party_matched = false
+	_apply_party_members(data)
+	_next_party_poll_ms = Time.get_ticks_msec() + PARTY_POLL_MS
+	_refresh_party_ui()
+	status.text = "Joined party %s" % _party_code.to_upper()
+
+
+func _poll_party() -> void:
+	if _party_code == "":
+		return
+	directory.get_party(_party_code, _client_id(), _on_party_state)
+
+
+func _on_party_state(ok: bool, data: Dictionary, code: int) -> void:
+	if not ok:
+		if code == 404:
+			_reset_party()
+			status.text = "Party ended"
+		return
+	_party_state = str(data.get("state", "IDLE"))
+	_party_leader = bool(data.get("leader", false))
+	_apply_party_members(data)
+	_refresh_party_ui()
+	if _party_state != "MATCHED" or _party_matched:
+		return
+	var room = data.get("room", null)
+	if typeof(room) != TYPE_DICTIONARY:
+		return
+	var rd: Dictionary = room
+	if str(rd.get("host", "")) == "" or int(rd.get("port", 0)) <= 0:
+		return
+	_party_matched = true
+	var team := int(data.get("team", -1))
+	var ticket := str(data.get("join_ticket", ""))
+	var side := "DAWN" if team == 0 else ("DUSK" if team == 1 else "?")
+	status.text = "Party match found! Joining room %s on team %s..." % [str(rd.get("code", "")), side]
+	_begin_join(str(rd.get("host", "")), int(rd.get("port", 0)), str(rd.get("code", "")),
+			team, ticket)
+
+
+func _apply_party_members(data: Dictionary) -> void:
+	_party_members = data.get("members", [])
+	if data.has("leader"):
+		_party_leader = bool(data["leader"])
+	elif data.has("leader_id"):
+		_party_leader = str(data["leader_id"]) == _client_id()
+
+
+func _refresh_party_ui() -> void:
+	if party_idle_box == null or party_active_box == null:
+		return
+	var active := _party_code != ""
+	party_idle_box.visible = not active
+	party_active_box.visible = active
+	if not active:
+		return
+	party_code_label.text = "PARTY %s" % _party_code.to_upper()
+	var lines: Array[String] = []
+	for m in _party_members:
+		var md: Dictionary = m
+		var tags: Array[String] = []
+		if str(md.get("id", "")) == _client_id():
+			tags.append("YOU")
+		if str(md.get("id", "")) == _leader_id():
+			tags.append("LEADER")
+		var suffix := ("  · " + " · ".join(tags)) if not tags.is_empty() else ""
+		lines.append("%s%s" % [str(md.get("name", "?")), suffix])
+	party_members_label.text = "\n".join(lines)
+	party_leave_btn.visible = not _party_matched
+	party_queue_btn.visible = _party_leader and not _party_matched
+	party_queue_btn.text = "CANCEL QUEUE" if _party_state == "QUEUED" else "QUEUE AS PARTY"
+	party_queue_btn.disabled = _party_matched
+
+
+## The directory keeps members in join order and always promotes the earliest remaining
+## member, so the first entry is the leader.
+func _leader_id() -> String:
+	if _party_members.is_empty():
+		return ""
+	return str((_party_members[0] as Dictionary).get("id", ""))
+
+
+func _on_party_queue() -> void:
+	Sfx.play("click", -4.0)
+	if _party_state == "QUEUED":
+		directory.cancel_party_queue(_party_code, _on_party_cancelled)
+		status.text = "Leaving the party queue..."
+		return
+	directory.queue_party(_party_code, _client_id(), _on_party_queued)
+
+
+func _on_party_queued(ok: bool, data: Dictionary, _code: int) -> void:
+	if not ok:
+		status.text = "Party queue failed: " + str(data.get("error", "party busy"))
+		return
+	_party_state = "QUEUED"
+	_refresh_party_ui()
+	status.text = "Party queued — waiting for a match..."
+
+
+func _on_party_cancelled(ok: bool, _data: Dictionary, _code: int) -> void:
+	if ok:
+		_party_state = "IDLE"
+		_refresh_party_ui()
+		status.text = "Party queue cancelled"
+
+
+func _on_party_leave() -> void:
+	Sfx.play("click", -4.0)
+	if _party_code == "":
+		return
+	directory.leave_party(_party_code, _client_id(), _on_party_left)
+
+
+func _on_party_left(_ok: bool, _data: Dictionary, _code: int) -> void:
+	_reset_party()
+	status.text = "Left the party"
+
+
+func _on_party_copy() -> void:
+	if _party_code != "":
+		DisplayServer.clipboard_set(_party_code.to_upper())
+		status.text = "Party code copied"
+
+
+func _reset_party() -> void:
+	_party_code = ""
+	_party_leader = false
+	_party_state = ""
+	_party_members = []
+	_party_matched = false
+	_refresh_party_ui()
 
 
 # ---------------------------------------------------------------- create / code
@@ -398,15 +680,21 @@ func _on_join_code() -> void:
 
 # ---------------------------------------------------------------- ENet handoff
 
-func _begin_join(host: String, port: int, room_code: String) -> void:
+func _begin_join(host: String, port: int, room_code: String, team := -1, ticket := "") -> void:
 	if _joining:
 		return
 	if host == "" or port <= 0:
 		status.text = "Directory returned an invalid room address"
 		return
+	# A normal room join leaves an idle party; a party match (ticket != "") keeps it.
+	if ticket == "" and _party_code != "" and not _party_matched:
+		directory.leave_party(_party_code, _client_id())
+		_reset_party()
 	client = NetClient.ensure(get_tree().root)
 	client.auto_play = false
 	client.room_code = room_code
+	client.join_team = team
+	client.join_ticket = ticket
 	_wire_client()
 	_joining = true
 	_join_host = host
@@ -456,6 +744,7 @@ func _abort_join(reason: String) -> void:
 	_joining = false
 	_unwire_client()
 	if client != null:
+		client.clear_join_ticket()
 		client.disconnect_from()
 	status.text = reason
 
@@ -466,4 +755,5 @@ func _on_direct_ip() -> void:
 	Sfx.play("click", -4.0)
 	if client != null:
 		client.room_code = ""
+		client.clear_join_ticket()
 	get_tree().change_scene_to_file("res://scenes/net_lobby.tscn")
